@@ -1,0 +1,36 @@
+project:
+  name: qwen3_8b_dflash_vllm_compare
+  output_dir: outputs/eval/qwen3_8b_dflash_vllm_compare
+  seed: 42
+
+backend:
+  type: vllm
+  endpoint: http://localhost:8000/v1
+  target_model: qwen3-8b-dflash
+
+method:
+  name: dflash
+  family: external_drafter
+  candidate_type: block
+  draft_checkpoint: /home/tpc/Documents/nano-dflash/RexSpec/Qwen3-8B-DFlash-b16
+  requires_target_hidden_states: true
+  config:
+    block_size: 16
+    target_layer_ids: [2, 18, 33]
+  backend_config:
+    # Most vLLM deployments configure speculative decoding at server startup.
+    # If your vLLM fork accepts request-level fields, add them under payload/extra_body.
+    extra_body: {}
+
+benchmark:
+  name: gsm8k
+  max_samples: 16
+
+generation:
+  max_tokens: 1024
+  temperature: 0.0
+  top_p: 1.0
+
+metrics:
+  collect_trace: true
+  score_quality: false

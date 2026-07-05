@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "rexspec"
+version = "0.1.1"
+description = "Training and evaluation framework for speculative decoding methods."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+  "PyYAML>=6.0",
+]
+
+[project.optional-dependencies]
+eval = [
+  "datasets",
+  "huggingface_hub",
+  "modelscope",
+  "torch",
+  "transformers",
+  "tqdm",
+]
+train = [
+  "torch",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pyright]
+extraPaths = ["src"]
+pythonVersion = "3.10"

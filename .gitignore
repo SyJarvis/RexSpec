@@ -1,0 +1,46 @@
+# Trained draft model weights (managed externally: HF Hub / git-lfs / local)
+Qwen3-8B-DFlash-b16/
+
+# Embedded dependency git repos (132GB, managed separately)
+lib/tree_flash/
+lib/speculators/
+
+# Python
+__pycache__/
+*.py[cod]
+*.so
+*.egg-info/
+
+# Jupyter
+.ipynb_checkpoints/
+
+# Environments
+.venv/
+venv/
+
+# IDE
+.vscode/
+.idea/
+
+# Wandb
+wandb/
+
+# Experiment outputs
+output/
+lib/
+
+# Model weights
+*.bin
+*.safetensors
+*.pt
+*.pth
+*.ckpt
+*.onnx
+
+# Large data
+*.zip
+*.tar.gz
+
+# Temp
+*.tmp
+.DS_Store

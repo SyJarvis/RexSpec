@@ -1,0 +1,27 @@
+project:
+  name: qwen3_8b_vllm_baseline
+  output_dir: outputs/eval/qwen3_8b_vllm_baseline
+  seed: 42
+
+backend:
+  type: vllm
+  endpoint: http://localhost:8000/v1
+  target_model: /home/tpc/.cache/modelscope/hub/models/Qwen/Qwen3-8B
+
+method:
+  name: baseline
+  family: none
+  candidate_type: none
+
+benchmark:
+  name: gsm8k
+  max_samples: 16
+
+generation:
+  max_tokens: 1024
+  temperature: 0.0
+  top_p: 1.0
+
+metrics:
+  collect_trace: true
+  score_quality: false
