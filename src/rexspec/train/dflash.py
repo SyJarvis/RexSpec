@@ -4,11 +4,15 @@ from __future__ import annotations
 
 import copy
 import json
+import math
 import random
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
+
+from rich.console import Console
+from rich.table import Table
 
 try:
     import torch
@@ -27,12 +31,14 @@ class TrainDFlashArgs:
     target_model: str = DEFAULT_TARGET_MODEL
     output_dir: str = "outputs/train/dflash_qwen3_8b_open_perfectblend"
     num_draft_layers: int = 6
+    target_layer_ids: list[int] | None = None
     block_size: int = 16
     mask_token_id: int = 151643
     batch_size: int = 1
+    epochs: float | None = 5.0
     learning_rate: float = 3e-4
     weight_decay: float = 0.01
-    max_steps: int = 1000
+    max_steps: int | None = None
     warmup_steps: int = 100
     min_lr_ratio: float = 0.1
     save_every: int = 500
@@ -63,6 +69,8 @@ def train_dflash(args: TrainDFlashArgs) -> Path:
         raise ValueError("rollout_steps must be >= 1.")
     if args.rollout_steps >= args.block_size:
         raise ValueError("rollout_steps must be smaller than block_size.")
+    if args.epochs is not None and args.epochs <= 0:
+        raise ValueError("epochs must be > 0 when provided.")
 
     random.seed(args.seed)
     torch_module.manual_seed(args.seed)
@@ -70,16 +78,22 @@ def train_dflash(args: TrainDFlashArgs) -> Path:
     dtype = _torch_dtype(args.dtype)
     output_dir = Path(args.output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
-    (output_dir / "train_config.json").write_text(
-        json.dumps(asdict(args), indent=2, ensure_ascii=False),
-        encoding="utf-8",
-    )
     log_path = output_dir / "train_log.jsonl"
     wandb_run = _init_wandb(args)
+    cache_dir = Path(args.cache_dir)
+    cache_manifest = _read_optional_json(cache_dir / "manifest.json")
 
     target_config = AutoConfig.from_pretrained(args.target_model, trust_remote_code=args.trust_remote_code)
     num_target_layers = target_config.num_hidden_layers
-    target_layer_ids = build_target_layer_ids(num_target_layers, args.num_draft_layers)
+    cached_layer_ids = cache_manifest.get("target_layer_ids")
+    if cached_layer_ids is not None:
+        cached_layer_ids = [int(layer_id) for layer_id in cached_layer_ids]
+    if args.target_layer_ids is not None:
+        target_layer_ids = args.target_layer_ids
+    elif cached_layer_ids is not None:
+        target_layer_ids = cached_layer_ids
+    else:
+        target_layer_ids = build_target_layer_ids(num_target_layers, args.num_draft_layers)
 
     # Frozen target provides input embeddings and the shared lm_head.
     target = AutoModelForCausalLM.from_pretrained(
@@ -97,10 +111,31 @@ def train_dflash(args: TrainDFlashArgs) -> Path:
     draft_config = _build_draft_config(target_config, args, target_layer_ids)
     draft = Qwen3DFlashDraftModel(draft_config).to(device=device, dtype=dtype)
 
-    cache_dir = Path(args.cache_dir)
     index = _read_jsonl(cache_dir / "index.jsonl")
     if not index:
         raise ValueError(f"No samples found in {cache_dir / 'index.jsonl'}.")
+    if cached_layer_ids is not None and list(cached_layer_ids) != target_layer_ids:
+        raise ValueError(
+            f"Cache target_layer_ids={cached_layer_ids} does not match "
+            f"training target_layer_ids={target_layer_ids}. "
+            "Pass the same --target-layer-ids used for hidden-state extraction, "
+            "or omit it to use the cache manifest."
+        )
+    steps_per_epoch = math.ceil(len(index) / max(args.batch_size, 1))
+    if args.max_steps is None:
+        if args.epochs is None:
+            raise ValueError("Either max_steps or epochs must be provided.")
+        args.max_steps = max(1, math.ceil(args.epochs * steps_per_epoch))
+    if args.max_steps < 1:
+        raise ValueError("max_steps must be >= 1.")
+
+    train_config = asdict(args)
+    train_config["target_layer_ids"] = target_layer_ids
+    train_config["steps_per_epoch"] = steps_per_epoch
+    (output_dir / "train_config.json").write_text(
+        json.dumps(train_config, indent=2, ensure_ascii=False),
+        encoding="utf-8",
+    )
 
     optimizer = torch_module.optim.AdamW(draft.parameters(), lr=args.learning_rate, weight_decay=args.weight_decay)
     scheduler = _build_warmup_decay_scheduler(optimizer, args, torch_module)
@@ -110,10 +145,15 @@ def train_dflash(args: TrainDFlashArgs) -> Path:
         draft = ds_engine
     max_anchors = 1
 
-    print(
-        f"[train] cache={cache_dir} samples={len(index)} block_size={args.block_size} "
-        f"rollout_steps={args.rollout_steps} num_draft_layers={args.num_draft_layers} "
-        f"target_layer_ids={target_layer_ids}"
+    _print_train_summary(
+        args=args,
+        cache_dir=cache_dir,
+        output_dir=output_dir,
+        num_samples=len(index),
+        steps_per_epoch=steps_per_epoch,
+        target_layer_ids=target_layer_ids,
+        num_target_layers=num_target_layers,
+        dtype_name=args.dtype,
     )
 
     draft.train()
@@ -166,6 +206,10 @@ def train_dflash(args: TrainDFlashArgs) -> Path:
                     elapsed = time.perf_counter() - train_start
                     metrics = {
                         "step": global_step,
+                        "max_steps": args.max_steps,
+                        "epoch": global_step / max(steps_per_epoch, 1),
+                        "step_in_epoch": ((global_step - 1) % steps_per_epoch) + 1,
+                        "steps_per_epoch": steps_per_epoch,
                         "loss": mean_loss,
                         "learning_rate": lr,
                         "samples": seen_samples,
@@ -182,7 +226,11 @@ def train_dflash(args: TrainDFlashArgs) -> Path:
                     if wandb_run is not None:
                         wandb_run.log(metrics, step=global_step)
                     if global_step == 1 or global_step % args.log_every == 0:
-                        progress.set_postfix(loss=f"{mean_loss:.4f}", lr=f"{lr:.2e}")
+                        progress.set_postfix(
+                            epoch=f"{metrics['epoch']:.2f}",
+                            loss=f"{mean_loss:.4f}",
+                            lr=f"{lr:.2e}",
+                        )
                     pending_losses.clear()
                     pending_anchors = 0
                     if args.save_every > 0 and global_step % args.save_every == 0:
@@ -193,7 +241,7 @@ def train_dflash(args: TrainDFlashArgs) -> Path:
     _save_checkpoint(ds_engine.module if ds_engine is not None else draft, draft_config, final_dir)
     if wandb_run is not None:
         wandb_run.finish()
-    print(f"[train] done global_step={global_step} -> {final_dir}")
+    _print_train_done(final_dir=final_dir, global_step=global_step, elapsed_sec=time.perf_counter() - train_start)
     return final_dir
 
 
@@ -375,6 +423,69 @@ def _build_draft_config(target_config: Any, args: TrainDFlashArgs, target_layer_
     return cfg
 
 
+def _print_train_summary(
+    *,
+    args: TrainDFlashArgs,
+    cache_dir: Path,
+    output_dir: Path,
+    num_samples: int,
+    steps_per_epoch: int,
+    target_layer_ids: list[int],
+    num_target_layers: int,
+    dtype_name: str,
+) -> None:
+    rows = [
+        ("target_model", args.target_model),
+        ("cache_dir", str(cache_dir)),
+        ("output_dir", str(output_dir)),
+        ("samples", str(num_samples)),
+        ("batch_size", str(args.batch_size)),
+        ("epochs", _format_optional_float(args.epochs)),
+        ("steps_per_epoch", str(steps_per_epoch)),
+        ("max_steps", str(args.max_steps)),
+        ("num_draft_layers", str(args.num_draft_layers)),
+        ("target_layers", f"{target_layer_ids} / {num_target_layers}"),
+        ("block_size", str(args.block_size)),
+        ("rollout_steps", str(args.rollout_steps)),
+        ("learning_rate", f"{args.learning_rate:.2e}"),
+        ("warmup_steps", str(args.warmup_steps)),
+        ("dtype", dtype_name),
+        ("device", args.device),
+    ]
+    table = Table(title="RexSpec DFlash Training", show_header=True, header_style="bold")
+    table.add_column("Parameter", no_wrap=True)
+    table.add_column("Value")
+    for name, value in rows:
+        table.add_row(name, value)
+    Console().print(table)
+
+
+def _print_train_done(*, final_dir: Path, global_step: int, elapsed_sec: float) -> None:
+    message = (
+        f"[train] done steps={global_step} elapsed={_format_duration(elapsed_sec)} "
+        f"final={final_dir}"
+    )
+    Console().print(f"[bold green]{message}[/bold green]")
+
+
+def _format_optional_float(value: float | None) -> str:
+    if value is None:
+        return "n/a"
+    if float(value).is_integer():
+        return str(int(value))
+    return f"{value:.4g}"
+
+
+def _format_duration(seconds: float) -> str:
+    if seconds < 60:
+        return f"{seconds:.1f}s"
+    minutes, sec = divmod(seconds, 60)
+    if minutes < 60:
+        return f"{int(minutes)}m{sec:.0f}s"
+    hours, minutes = divmod(minutes, 60)
+    return f"{int(hours)}h{int(minutes)}m{sec:.0f}s"
+
+
 def _append_jsonl(path: Path, row: dict[str, Any]) -> None:
     with path.open("a", encoding="utf-8") as handle:
         handle.write(json.dumps(row, ensure_ascii=False) + "\n")
@@ -419,6 +530,12 @@ def _read_jsonl(path: Path) -> list[dict[str, Any]]:
             if line:
                 rows.append(json.loads(line))
     return rows
+
+
+def _read_optional_json(path: Path) -> dict[str, Any]:
+    if not path.exists():
+        return {}
+    return json.loads(path.read_text(encoding="utf-8"))
 
 
 def _require_torch() -> Any:

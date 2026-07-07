@@ -1,0 +1,9 @@
+PyYAML>=6.0
+datasets
+huggingface_hub
+modelscope
+pyarrow
+rich
+torch
+transformers
+tqdm

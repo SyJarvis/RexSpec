@@ -13,12 +13,14 @@ def main() -> None:
     parser.add_argument("--target-model", default=DEFAULT_TARGET_MODEL)
     parser.add_argument("--output-dir", default="outputs/train/dflash_qwen3_8b_open_perfectblend")
     parser.add_argument("--num-draft-layers", type=int, default=6)
+    parser.add_argument("--target-layer-ids", type=_parse_target_layer_ids)
     parser.add_argument("--block-size", type=int, default=16)
     parser.add_argument("--mask-token-id", type=int, default=151643)
     parser.add_argument("--batch-size", type=int, default=1)
+    parser.add_argument("--epochs", type=float, default=5.0)
     parser.add_argument("--learning-rate", type=float, default=3e-4)
     parser.add_argument("--weight-decay", type=float, default=0.01)
-    parser.add_argument("--max-steps", type=int, default=1000)
+    parser.add_argument("--max-steps", type=int)
     parser.add_argument("--warmup-steps", type=int, default=100)
     parser.add_argument("--min-lr-ratio", type=float, default=0.1)
     parser.add_argument("--save-every", type=int, default=500)
@@ -39,9 +41,11 @@ def main() -> None:
             target_model=args.target_model,
             output_dir=args.output_dir,
             num_draft_layers=args.num_draft_layers,
+            target_layer_ids=args.target_layer_ids,
             block_size=args.block_size,
             mask_token_id=args.mask_token_id,
             batch_size=args.batch_size,
+            epochs=args.epochs,
             learning_rate=args.learning_rate,
             weight_decay=args.weight_decay,
             max_steps=args.max_steps,
@@ -60,6 +64,16 @@ def main() -> None:
         )
     )
     print(output)
+
+
+def _parse_target_layer_ids(value: str) -> list[int]:
+    try:
+        layer_ids = [int(part.strip()) for part in value.split(",") if part.strip()]
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError("--target-layer-ids must be comma-separated integers.") from exc
+    if not layer_ids:
+        raise argparse.ArgumentTypeError("--target-layer-ids cannot be empty.")
+    return layer_ids
 
 
 if __name__ == "__main__":

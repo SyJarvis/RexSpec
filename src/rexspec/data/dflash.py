@@ -47,6 +47,7 @@ class ExtractHiddenStatesArgs:
     output_dir: str = "cache/train/dflash/qwen3_8b_open_perfectblend/target_hidden"
     backend: str = "transformers"
     num_draft_layers: int = 6
+    target_layer_ids: list[int] | None = None
     dtype: str = "bfloat16"
     device: str = "cuda"
     trust_remote_code: bool = True
@@ -173,7 +174,10 @@ def extract_dflash_hidden_states(args: ExtractHiddenStatesArgs) -> Path:
     ).to(device)
     target.eval()
 
-    target_layer_ids = build_target_layer_ids(target_config.num_hidden_layers, args.num_draft_layers)
+    target_layer_ids = args.target_layer_ids or build_target_layer_ids(
+        target_config.num_hidden_layers,
+        args.num_draft_layers,
+    )
     output_dir = Path(args.output_dir)
     shard_dir = output_dir / "shards"
     shard_dir.mkdir(parents=True, exist_ok=True)
