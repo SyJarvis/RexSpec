@@ -166,6 +166,37 @@ outputs/train/dflash_qwen3_8b_open_perfectblend/
 outputs/train/dflash_qwen3_8b_open_perfectblend/final
 ```
 
+### vLLM 在线训练
+
+在线训练不再预先落盘 `target_hidden/` cache，而是在训练时请求 vLLM 生成 hidden states。vLLM 需要用项目内的启动脚本，并且 `--target-layer-ids` 必须和训练脚本一致：
+
+```bash
+python scripts/launch_vllm.py Qwen/Qwen3-8B \
+  --hidden-states-path /tmp/rexspec_hidden_states \
+  --target-layer-ids 1 9 17 25 33 \
+  --include-last-layer \
+  -- --port 8000
+```
+
+训练：
+
+```bash
+python scripts/train.py \
+  --training-mode online-vllm \
+  --tokenized cache/train/dflash/qwen3_8b_open_perfectblend/tokenized.arrow \
+  --target-model Qwen/Qwen3-8B \
+  --target-layer-ids 1,9,17,25,33 \
+  --include-verifier-last-layer \
+  --vllm-endpoint http://localhost:8000/v1 \
+  --output-dir outputs/train/dflash_qwen3_8b_open_perfectblend_online \
+  --epochs 5 \
+  --device cuda
+```
+
+`--on-generate delete` 会在读完 vLLM 返回的 safetensors 后删除临时文件；`--on-generate cache --hidden-states-dir ...` 会把 `hs_N.safetensors` 缓存下来，后续 epoch 可以复用。
+
+当前 KL 训练需要 verifier last hidden states，因此 vLLM 端需要保留最后一层。`launch_vllm.py` 默认 `--include-last-layer`，训练端默认 `--include-verifier-last-layer`。
+
 ### 训练步数
 
 默认按 epoch 推导：

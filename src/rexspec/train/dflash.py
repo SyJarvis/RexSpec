@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import copy
+import fcntl
 import json
 import math
+import os
 import random
+import shutil
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -30,6 +33,15 @@ class TrainDFlashArgs:
     cache_dir: str
     target_model: str = DEFAULT_TARGET_MODEL
     output_dir: str = "outputs/train/dflash_qwen3_8b_open_perfectblend"
+    training_mode: str = "offline"
+    tokenized: str | None = None
+    vllm_endpoint: str = "http://localhost:8000/v1"
+    vllm_model: str | None = None
+    hidden_states_dir: str | None = None
+    include_verifier_last_layer: bool = True
+    on_generate: str = "delete"
+    request_timeout: float = 120.0
+    max_retries: int = 3
     num_draft_layers: int = 6
     target_layer_ids: list[int] | None = None
     block_size: int = 16
@@ -71,6 +83,16 @@ def train_dflash(args: TrainDFlashArgs) -> Path:
         raise ValueError("rollout_steps must be smaller than block_size.")
     if args.epochs is not None and args.epochs <= 0:
         raise ValueError("epochs must be > 0 when provided.")
+    if args.training_mode not in {"offline", "online-vllm"}:
+        raise ValueError("training_mode must be 'offline' or 'online-vllm'.")
+    if args.on_generate not in {"cache", "delete"}:
+        raise ValueError("on_generate must be 'cache' or 'delete'.")
+    if args.training_mode == "online-vllm" and not args.include_verifier_last_layer:
+        raise ValueError(
+            "DFlash KL training requires verifier last hidden states. "
+            "Start vLLM with launch_vllm.py default include-last-layer behavior, "
+            "and do not pass --no-include-verifier-last-layer."
+        )
 
     random.seed(args.seed)
     torch_module.manual_seed(args.seed)
@@ -81,7 +103,7 @@ def train_dflash(args: TrainDFlashArgs) -> Path:
     log_path = output_dir / "train_log.jsonl"
     wandb_run = _init_wandb(args)
     cache_dir = Path(args.cache_dir)
-    cache_manifest = _read_optional_json(cache_dir / "manifest.json")
+    cache_manifest = _read_optional_json(cache_dir / "manifest.json") if args.training_mode == "offline" else {}
 
     target_config = AutoConfig.from_pretrained(args.target_model, trust_remote_code=args.trust_remote_code)
     num_target_layers = target_config.num_hidden_layers
@@ -111,9 +133,10 @@ def train_dflash(args: TrainDFlashArgs) -> Path:
     draft_config = _build_draft_config(target_config, args, target_layer_ids)
     draft = Qwen3DFlashDraftModel(draft_config).to(device=device, dtype=dtype)
 
-    index = _read_jsonl(cache_dir / "index.jsonl")
+    source = _build_hidden_state_source(args, cache_dir, target_layer_ids)
+    index = source.index
     if not index:
-        raise ValueError(f"No samples found in {cache_dir / 'index.jsonl'}.")
+        raise ValueError("No training samples found.")
     if cached_layer_ids is not None and list(cached_layer_ids) != target_layer_ids:
         raise ValueError(
             f"Cache target_layer_ids={cached_layer_ids} does not match "
@@ -149,6 +172,7 @@ def train_dflash(args: TrainDFlashArgs) -> Path:
         args=args,
         cache_dir=cache_dir,
         output_dir=output_dir,
+        training_mode=args.training_mode,
         num_samples=len(index),
         steps_per_epoch=steps_per_epoch,
         target_layer_ids=target_layer_ids,
@@ -174,7 +198,7 @@ def train_dflash(args: TrainDFlashArgs) -> Path:
                     break
                 loss_val = _train_sample(
                     index[sample_idx],
-                    cache_dir,
+                    source,
                     draft,
                     embed,
                     lm_head,
@@ -247,7 +271,7 @@ def train_dflash(args: TrainDFlashArgs) -> Path:
 
 def _train_sample(
     entry: dict[str, Any],
-    cache_dir: Path,
+    source: "_HiddenStateSource",
     draft: Any,
     embed: Any,
     lm_head: Any,
@@ -264,14 +288,7 @@ def _train_sample(
     seq_len = len(input_ids)
 
     id_tensor = torch_module.tensor(input_ids, dtype=torch_module.long, device=device)
-    shard = torch_module.load(
-        cache_dir / entry["hidden_path"], map_location=device, weights_only=True
-    )
-    if "verifier_last_hidden" not in shard:
-        raise ValueError(
-            f"{entry['hidden_path']} does not contain verifier_last_hidden. "
-            "Re-run scripts/extract_hidden_states.py with the current code."
-        )
+    shard = source.load(entry, device=device, dtype=dtype, torch_module=torch_module)
     hidden = shard["target_hidden"].to(dtype)
     verifier_last_hidden = shard["verifier_last_hidden"].to(dtype)
 
@@ -423,11 +440,206 @@ def _build_draft_config(target_config: Any, args: TrainDFlashArgs, target_layer_
     return cfg
 
 
+class _HiddenStateSource:
+    def __init__(self, index: list[dict[str, Any]]) -> None:
+        self.index = index
+
+    def load(self, entry: dict[str, Any], *, device: Any, dtype: Any, torch_module: Any) -> dict[str, Any]:
+        raise NotImplementedError
+
+
+class _OfflineHiddenStateSource(_HiddenStateSource):
+    def __init__(self, cache_dir: Path, index: list[dict[str, Any]]) -> None:
+        super().__init__(index)
+        self.cache_dir = cache_dir
+
+    def load(self, entry: dict[str, Any], *, device: Any, dtype: Any, torch_module: Any) -> dict[str, Any]:
+        shard = torch_module.load(
+            self.cache_dir / entry["hidden_path"], map_location=device, weights_only=True
+        )
+        if "verifier_last_hidden" not in shard:
+            raise ValueError(
+                f"{entry['hidden_path']} does not contain verifier_last_hidden. "
+                "Re-run scripts/extract_hidden_states.py with the current code."
+            )
+        return shard
+
+
+class _VLLMOnlineHiddenStateSource(_HiddenStateSource):
+    def __init__(
+        self,
+        *,
+        index: list[dict[str, Any]],
+        endpoint: str,
+        model: str | None,
+        hidden_states_dir: Path,
+        include_verifier_last_layer: bool,
+        on_generate: str,
+        request_timeout: float,
+        max_retries: int,
+        target_layer_ids: list[int],
+    ) -> None:
+        super().__init__(index)
+        self.endpoint = endpoint.rstrip("/")
+        self.model = model
+        self.hidden_states_dir = hidden_states_dir
+        self.hidden_states_dir.mkdir(parents=True, exist_ok=True)
+        self.include_verifier_last_layer = include_verifier_last_layer
+        self.on_generate = on_generate
+        self.request_timeout = request_timeout
+        self.max_retries = max_retries
+        self.target_layer_ids = target_layer_ids
+        self._client = None
+
+    def load(self, entry: dict[str, Any], *, device: Any, dtype: Any, torch_module: Any) -> dict[str, Any]:
+        sample_idx = int(entry["sample_index"])
+        cached_path = self.hidden_states_dir / f"hs_{sample_idx}.safetensors"
+        hs_path = cached_path if cached_path.exists() else Path(self._generate(entry["input_ids"]))
+        loaded = self._load_safetensors(hs_path, device=device)
+        token_ids = loaded.get("token_ids")
+        if token_ids is None:
+            raise ValueError(f"{hs_path} does not contain token_ids.")
+        expected = torch_module.tensor(entry["input_ids"], dtype=token_ids.dtype, device=token_ids.device)
+        if not torch_module.equal(token_ids, expected):
+            raise ValueError(f"vLLM hidden states token_ids do not match sample {sample_idx}.")
+
+        hidden_states = loaded["hidden_states"].to(device=device, dtype=dtype)
+        expected_layers = len(self.target_layer_ids) + int(self.include_verifier_last_layer)
+        if hidden_states.ndim != 3 or hidden_states.shape[1] != expected_layers:
+            raise ValueError(
+                f"Expected vLLM hidden_states shape [seq_len, {expected_layers}, hidden_size] "
+                f"for target_layer_ids={self.target_layer_ids} plus verifier last layer, "
+                f"got {tuple(hidden_states.shape)}. Start vLLM with scripts/launch_vllm.py "
+                "and matching --target-layer-ids / --include-last-layer settings."
+            )
+
+        if self.on_generate == "cache" and hs_path != cached_path:
+            shutil.move(str(hs_path), cached_path)
+        elif self.on_generate == "delete" and hs_path != cached_path:
+            hs_path.unlink(missing_ok=True)
+
+        return {
+            "target_hidden": hidden_states[:, :-1].flatten(1),
+            "verifier_last_hidden": hidden_states[:, -1],
+        }
+
+    def _load_safetensors(self, path: Path, *, device: Any) -> dict[str, Any]:
+        self._wait_for_lock(path)
+        try:
+            from safetensors.torch import load_file
+        except ModuleNotFoundError as exc:
+            raise ModuleNotFoundError("Online vLLM training requires `safetensors`.") from exc
+        if not path.exists():
+            raise FileNotFoundError(f"vLLM hidden states file not found: {path}")
+        return load_file(path, device=str(device))
+
+    def _generate(self, input_ids: list[int]) -> str:
+        client = self._openai_client()
+        model = self._model_id(client)
+        last_error: Exception | None = None
+        for attempt in range(self.max_retries + 1):
+            try:
+                response = client.completions.create(
+                    model=model,
+                    prompt=input_ids,
+                    max_tokens=1,
+                    extra_body={"return_token_ids": True},
+                    timeout=self.request_timeout,
+                )
+                return self._hidden_states_path_from_response(response, input_ids)
+            except Exception as exc:  # pragma: no cover - exercised against live vLLM.
+                last_error = exc
+                if attempt >= self.max_retries:
+                    break
+                time.sleep(2 ** attempt)
+        raise RuntimeError(f"Failed to fetch vLLM hidden states after retries: {last_error}") from last_error
+
+    def _openai_client(self) -> Any:
+        if self._client is None:
+            try:
+                import openai
+            except ModuleNotFoundError as exc:
+                raise ModuleNotFoundError("Online vLLM training requires `openai`.") from exc
+            self._client = openai.OpenAI(base_url=self.endpoint, api_key="EMPTY", max_retries=0)
+        return self._client
+
+    def _model_id(self, client: Any) -> str:
+        if self.model is not None:
+            return self.model
+        models = client.models.list()
+        self.model = models.data[0].id
+        return self.model
+
+    @staticmethod
+    def _hidden_states_path_from_response(response: Any, input_ids: list[int]) -> str:
+        prompt_token_ids = getattr(response.choices[0], "prompt_token_ids", None)
+        if prompt_token_ids is None:
+            prompt_token_ids = getattr(response, "prompt_token_ids", None)
+        if prompt_token_ids is not None and list(prompt_token_ids) != list(input_ids):
+            raise ValueError("vLLM response prompt_token_ids do not match request input_ids.")
+        kv_transfer_params = getattr(response, "kv_transfer_params", None)
+        if kv_transfer_params is None:
+            raise ValueError("vLLM response missing kv_transfer_params.hidden_states_path.")
+        hidden_states_path = kv_transfer_params.get("hidden_states_path")
+        if not hidden_states_path:
+            raise ValueError("vLLM response hidden_states_path is empty.")
+        return str(hidden_states_path)
+
+    @staticmethod
+    def _wait_for_lock(path: Path, timeout: float = 10.0) -> None:
+        lock_path = Path(str(path) + ".lock")
+        if not lock_path.exists():
+            return
+        try:
+            fd = os.open(lock_path, os.O_RDONLY)
+        except FileNotFoundError:
+            return
+        try:
+            deadline = time.monotonic() + timeout
+            while True:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError(f"Timed out waiting for hidden states lock: {lock_path}") from None
+                    time.sleep(0.1)
+        finally:
+            os.close(fd)
+        lock_path.unlink(missing_ok=True)
+
+
+def _build_hidden_state_source(
+    args: TrainDFlashArgs,
+    cache_dir: Path,
+    target_layer_ids: list[int],
+) -> _HiddenStateSource:
+    if args.training_mode == "offline":
+        return _OfflineHiddenStateSource(cache_dir, _read_jsonl(cache_dir / "index.jsonl"))
+    if args.tokenized is None:
+        raise ValueError("--tokenized is required when training_mode='online-vllm'.")
+    if args.hidden_states_dir is None:
+        args.hidden_states_dir = str(Path(args.output_dir) / "online_hidden_states")
+    hidden_states_dir = Path(args.hidden_states_dir)
+    return _VLLMOnlineHiddenStateSource(
+        index=_read_tokenized_arrow_rows(Path(args.tokenized)),
+        endpoint=args.vllm_endpoint,
+        model=args.vllm_model,
+        hidden_states_dir=hidden_states_dir,
+        include_verifier_last_layer=args.include_verifier_last_layer,
+        on_generate=args.on_generate,
+        request_timeout=args.request_timeout,
+        max_retries=args.max_retries,
+        target_layer_ids=target_layer_ids,
+    )
+
+
 def _print_train_summary(
     *,
     args: TrainDFlashArgs,
     cache_dir: Path,
     output_dir: Path,
+    training_mode: str,
     num_samples: int,
     steps_per_epoch: int,
     target_layer_ids: list[int],
@@ -436,7 +648,12 @@ def _print_train_summary(
 ) -> None:
     rows = [
         ("target_model", args.target_model),
-        ("cache_dir", str(cache_dir)),
+        ("training_mode", training_mode),
+        ("cache_dir", str(cache_dir) if training_mode == "offline" else "n/a"),
+        ("tokenized", str(args.tokenized) if args.tokenized else "n/a"),
+        ("vllm_endpoint", args.vllm_endpoint if training_mode == "online-vllm" else "n/a"),
+        ("hidden_states_dir", str(args.hidden_states_dir) if args.hidden_states_dir else "n/a"),
+        ("include_verifier_last_layer", str(args.include_verifier_last_layer)),
         ("output_dir", str(output_dir)),
         ("samples", str(num_samples)),
         ("batch_size", str(args.batch_size)),
@@ -536,6 +753,27 @@ def _read_optional_json(path: Path) -> dict[str, Any]:
     if not path.exists():
         return {}
     return json.loads(path.read_text(encoding="utf-8"))
+
+
+def _read_tokenized_arrow_rows(path: Path) -> list[dict[str, Any]]:
+    try:
+        import pyarrow.ipc as ipc
+    except ModuleNotFoundError as exc:
+        raise ModuleNotFoundError("Online vLLM training requires `pyarrow`.") from exc
+
+    rows: list[dict[str, Any]] = []
+    with path.open("rb") as handle:
+        with ipc.open_file(handle) as reader:
+            for idx, row in enumerate(reader.read_all().to_pylist()):
+                rows.append(
+                    {
+                        "sample_index": idx,
+                        "sample_id": row["sample_id"],
+                        "input_ids": row["input_ids"],
+                        "prompt_len": int(row["prompt_len"]),
+                    }
+                )
+    return rows
 
 
 def _require_torch() -> Any:
