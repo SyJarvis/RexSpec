@@ -1,97 +1,308 @@
 # RexSpec
 
-RexSpec is a lightweight inference and benchmark framework for speculative
-decoding methods. The current scope is DFlash inference testing: local
-Transformers demos, Transformers-backed benchmark runs, and vLLM serving
-benchmarks.
+RexSpec 是一个面向 speculative decoding 的训练、推理和评测框架。当前主线是 DFlash：支持为 Qwen3 target model 准备训练数据、抽取 target hidden states、训练 DFlash draft model，并通过 Transformers / vLLM / SGLang 相关入口做 benchmark。
 
-## Current Status
+## 当前状态
 
-Implemented:
+已实现：
 
-- vLLM OpenAI-compatible backend.
-- Local Transformers backend for target-only and DFlash runs.
-- YAML/JSON eval config loading.
-- JSONL benchmark loading, including local GSM8K benchmark data.
-- Baseline and speculative evaluation loops.
-- Request-level metrics aggregation, including TPS and DFlash acceptance stats
-  when the backend exposes them.
-- Completed-run comparison from two output directories.
-- Qwen3 DFlash draft model and local DFlash generation loop.
+- Qwen3 DFlash draft model。
+- DFlash 离线训练闭环：数据 tokenization、target hidden-state cache、draft model 训练。
+- 显式 `target_layer_ids` 配置；未显式指定时按 `num_draft_layers` 均匀选取 target layers。
+- 训练默认按 epoch 推导 step 数，默认 `epochs=5`。
+- 训练启动参数摘要和 JSONL 本地日志。
+- 本地 Transformers backend。
+- vLLM OpenAI-compatible backend。
+- SGLang HTTP benchmark backend。
+- YAML/JSON eval config 加载。
+- benchmark 数据加载、请求级 metrics 聚合、baseline/speculative 对比。
 
-Not implemented yet:
+暂未完整实现：
 
-- Offline hidden-state precomputation.
-- DDTree / TreeFlash training and local verifier adapters.
-- Token-level acceptance trace parsing when vLLM does not return it in the API response.
-- Quality scoring / benchmark accuracy.
+- SGLang 侧 hidden states 导出。标准 SGLang/OpenAI-compatible API 默认不返回逐层 hidden states，目前训练数据抽取使用 Transformers。
+- DDTree / TreeFlash 训练。
+- vLLM API 未返回 acceptance trace 时的 token-level acceptance 解析。
+- 自动质量评分 / benchmark accuracy。
 
-## Architecture
+## 安装
 
-```text
-scripts/eval.py
-  -> rexspec.config
-  -> rexspec.eval.SpeculativeEvaluator
-  -> rexspec.backends.TransformersBackend | VLLMBackend
-  -> outputs/eval/*
-```
-
-Main modules:
-
-- `rexspec.config`: eval schema and config loader.
-- `rexspec.backends`: backend contracts, local Transformers backend, and vLLM implementation.
-- `rexspec.eval.benchmark`: benchmark JSONL loading.
-- `rexspec.eval.evaluator`: baseline/speculative evaluation orchestration.
-- `rexspec.eval.metrics`: latency, TPS and speedup metrics.
-- `rexspec.eval.compare`: compare completed baseline and speculative runs.
-- `rexspec.models.dflash`: shared DFlash utilities, Qwen3 draft model, and generation loop.
-
-The local Transformers path uses one RexSpec DFlash generation loop:
-`rexspec.models.dflash.qwen3.generation.dflash_generate`. The vLLM path remains
-the production serving benchmark path and uses a vLLM server started with
-`--speculative-config`.
-
-## Environment
-
-Use the existing speculators environment:
+建议先安装依赖，再以 editable 模式安装 RexSpec：
 
 ```bash
-cd /home/tpc/Documents/nano-dflash/RexSpec
-source /home/tpc/Documents/nano-dflash/speculators_venv/bin/activate
+cd /workspace/research/projects/RexSpec
+pip install -r requirements.txt
 pip install -e .
 ```
 
-Install RexSpec in editable mode before running scripts or demos. The scripts
-import the installed package and do not modify `sys.path`.
+`requirements.txt` 包含训练和评测常用依赖：
 
-## Local Transformers Quick Benchmark
-
-Run baseline generation without a draft model:
-
-```bash
-python baseline_demo.py \
-  --target-model /data/models/Qwen3-8B \
-  --prompt "Write a quicksort in Python." \
-  --max-new-tokens 512
+```text
+PyYAML
+datasets
+huggingface_hub
+modelscope
+pyarrow
+rich
+torch
+transformers
+tqdm
 ```
 
-Run DFlash generation with the local draft model:
+## DFlash Draft Model 训练
 
-```bash
-python demo.py \
-  --target-model /data/models/Qwen3-8B \
-  --draft-model /home/tpc/Documents/nano-dflash/RexSpec/Qwen3-8B-DFlash-b16 \
-  --prompt "Write a quicksort in Python." \
-  --max-new-tokens 512
+训练分三步：
+
+```text
+原始 ShareGPT-style 数据
+  -> tokenized.arrow
+  -> target_hidden cache
+  -> DFlash draft checkpoint
 ```
 
-Both scripts print generated tokens, elapsed seconds, and TPS. The DFlash script
-also prints verify steps, accepted/proposed draft tokens, acceptance rate, and
-average acceptance/advance length.
+默认示例：
 
-## Local Transformers Eval
+```text
+target model: Qwen/Qwen3-8B
+dataset:      mlabonne/open-perfectblend
+target layers: [1, 9, 17, 25, 33]
+```
 
-Run target-only baseline:
+### 1. 准备 tokenized 数据
+
+```bash
+python scripts/prepare_data.py \
+  --dataset mlabonne/open-perfectblend \
+  --tokenizer Qwen/Qwen3-8B \
+  --output-dir cache/train/dflash/qwen3_8b_open_perfectblend \
+  --max-samples 1000
+```
+
+输出：
+
+```text
+cache/train/dflash/qwen3_8b_open_perfectblend/
+├── tokenized.arrow
+└── tokenized.manifest.json
+```
+
+每条样本包含 `input_ids`、`prompt_len`、`sample_id` 等字段。`prompt_len` 用来区分 prompt 和 assistant 回复，训练时只在 assistant 区间采样 token anchor。
+
+### 2. 抽取 target hidden states
+
+```bash
+python scripts/extract_hidden_states.py \
+  --tokenized cache/train/dflash/qwen3_8b_open_perfectblend/tokenized.arrow \
+  --target-model Qwen/Qwen3-8B \
+  --output-dir cache/train/dflash/qwen3_8b_open_perfectblend/target_hidden \
+  --target-layer-ids 1,9,17,25,33 \
+  --backend transformers \
+  --device cuda
+```
+
+输出：
+
+```text
+cache/train/dflash/qwen3_8b_open_perfectblend/target_hidden/
+├── manifest.json
+├── index.jsonl
+└── shards/
+    ├── sample-000000.pt
+    ├── sample-000001.pt
+    └── ...
+```
+
+每个 shard 保存：
+
+```text
+target_hidden
+verifier_last_hidden
+```
+
+含义：
+
+- `target_hidden`：按 `target_layer_ids` 选取 target model 多层 hidden states 后 concat，用作 DFlash draft model 的条件输入。
+- `verifier_last_hidden`：target model 最终 hidden state，训练时通过冻结的 target `lm_head` 生成 teacher logits。
+
+`manifest.json` 会保存 `target_layer_ids`。训练阶段如果不传 `--target-layer-ids`，会优先读取这个 manifest 中的配置。
+
+如果不传 `--target-layer-ids`，代码会按：
+
+```text
+build_target_layer_ids(num_target_layers, num_draft_layers)
+```
+
+均匀生成 target layers。例如 Qwen3-8B、`num_draft_layers=6` 默认得到：
+
+```text
+[1, 7, 14, 20, 27, 33]
+```
+
+### 3. 训练 draft model
+
+```bash
+python scripts/train.py \
+  --data-dir cache/train/dflash/qwen3_8b_open_perfectblend/target_hidden \
+  --target-model Qwen/Qwen3-8B \
+  --output-dir outputs/train/dflash_qwen3_8b_open_perfectblend \
+  --epochs 5 \
+  --device cuda
+```
+
+如果 `target_hidden/manifest.json` 中有 `target_layer_ids`，这里不需要重复传。若显式传入 `--target-layer-ids`，训练脚本会检查它是否和 cache manifest 一致。
+
+输出：
+
+```text
+outputs/train/dflash_qwen3_8b_open_perfectblend/
+├── train_config.json
+├── train_log.jsonl
+├── checkpoint-000500/
+└── final/
+```
+
+最终可用于推理和评测的 draft checkpoint 是：
+
+```text
+outputs/train/dflash_qwen3_8b_open_perfectblend/final
+```
+
+### 训练步数
+
+默认按 epoch 推导：
+
+```text
+steps_per_epoch = ceil(有效样本数 / batch_size)
+max_steps = ceil(epochs * steps_per_epoch)
+```
+
+默认：
+
+```text
+epochs = 5
+batch_size = 1
+```
+
+如果显式传 `--max-steps`，则使用指定 step 数覆盖 epoch 推导：
+
+```bash
+python scripts/train.py \
+  --data-dir cache/train/dflash/qwen3_8b_open_perfectblend/target_hidden \
+  --target-model Qwen/Qwen3-8B \
+  --max-steps 1000 \
+  --device cuda
+```
+
+### 训练日志
+
+训练启动时会打印一张 `rich` 表格，包含：
+
+```text
+target_model
+cache_dir
+output_dir
+samples
+batch_size
+epochs
+steps_per_epoch
+max_steps
+num_draft_layers
+target_layers
+block_size
+rollout_steps
+learning_rate
+warmup_steps
+dtype
+device
+```
+
+每个 optimizer step 会向 `train_log.jsonl` 写入一行 JSON，包含：
+
+```text
+step
+max_steps
+epoch
+step_in_epoch
+steps_per_epoch
+loss
+learning_rate
+samples
+anchors
+elapsed_sec
+samples_per_sec
+rollout_steps
+dflash_decay_gamma
+cuda_memory_allocated_gb
+cuda_max_memory_allocated_gb
+```
+
+可选开启 wandb：
+
+```bash
+python scripts/train.py \
+  --data-dir cache/train/dflash/qwen3_8b_open_perfectblend/target_hidden \
+  --target-model Qwen/Qwen3-8B \
+  --wandb-project rexspec-dflash \
+  --wandb-run-name qwen3_8b_openperfectblend \
+  --device cuda
+```
+
+本地 `train_log.jsonl` 始终是主日志。
+
+### Smoke Test 示例
+
+只抽 2 条样本：
+
+```bash
+python scripts/extract_hidden_states.py \
+  --tokenized cache/train/dflash/qwen3_8b_open_perfectblend_smoke/tokenized.arrow \
+  --target-model /workspace/research/models/Qwen3-8B \
+  --output-dir cache/train/dflash/qwen3_8b_open_perfectblend_smoke/target_hidden \
+  --target-layer-ids 1,9,17,25,33 \
+  --backend transformers \
+  --device cuda \
+  --max-samples 2
+```
+
+默认 5 epochs 训练：
+
+```bash
+python scripts/train.py \
+  --data-dir cache/train/dflash/qwen3_8b_open_perfectblend_smoke/target_hidden \
+  --target-model /workspace/research/models/Qwen3-8B \
+  --output-dir outputs/train/dflash_smoke \
+  --device cuda
+```
+
+如果有效样本数是 2、`batch_size=1`，则：
+
+```text
+steps_per_epoch = 2
+max_steps = 10
+```
+
+## 训练机制概览
+
+当前 DFlash trainer 的核心逻辑：
+
+- 冻结 target model。
+- 使用 target embedding 和 target `lm_head`。
+- 只训练 `Qwen3DFlashDraftModel`。
+- `target_hidden` 来自多个 target middle layers。
+- `verifier_last_hidden` 过 target `lm_head` 得到 teacher logits。
+- draft hidden 过同一个 target `lm_head` 得到 student logits。
+- loss 使用 KL 分布监督。
+
+训练时每条样本会在 assistant 区间采样 token anchor，构造：
+
+```text
+draft_ids = [anchor_token, mask, mask, ..., mask]
+```
+
+然后训练 DFlash block 内后续 token 分布。注意这里的 token anchor 和 EAGLE-3 中的 hidden-state anchor layers 是两个概念。
+
+## 本地 Transformers 评测
+
+运行 target-only baseline：
 
 ```bash
 python scripts/eval.py run \
@@ -99,7 +310,7 @@ python scripts/eval.py run \
   --mode baseline
 ```
 
-Run DFlash speculative eval:
+运行 DFlash speculative eval：
 
 ```bash
 python scripts/eval.py run \
@@ -107,9 +318,9 @@ python scripts/eval.py run \
   --mode speculative
 ```
 
-## vLLM Baseline Evaluation
+## vLLM 评测
 
-Start target-only vLLM:
+启动 target-only vLLM：
 
 ```bash
 export MODEL_DIR=/data/models/Qwen3-8B
@@ -124,7 +335,7 @@ CUDA_VISIBLE_DEVICES=6,7 vllm serve "$MODEL_DIR" \
   --max-num-batched-tokens 32768
 ```
 
-Run RexSpec baseline eval:
+运行 baseline eval：
 
 ```bash
 python scripts/eval.py \
@@ -132,23 +343,11 @@ python scripts/eval.py \
   --mode baseline
 ```
 
-Outputs:
-
-```text
-outputs/eval/qwen3_8b_vllm_baseline/
-├── baseline_results.jsonl
-├── config.json
-├── metrics.json
-└── traces.jsonl
-```
-
-## DFlash Evaluation
-
-Stop the target-only server, then start vLLM with DFlash:
+启动带 DFlash 的 vLLM：
 
 ```bash
 export MODEL_DIR=/data/models/Qwen3-8B
-export DRAFT_DIR=/home/tpc/Documents/nano-dflash/RexSpec/Qwen3-8B-DFlash-b16
+export DRAFT_DIR=outputs/train/dflash_qwen3_8b_open_perfectblend/final
 
 CUDA_VISIBLE_DEVICES=6,7 vllm serve "$MODEL_DIR" \
   --served-model-name qwen3-8b-dflash \
@@ -166,10 +365,7 @@ CUDA_VISIBLE_DEVICES=6,7 vllm serve "$MODEL_DIR" \
   }'
 ```
 
-The DFlash config uses `target_model: qwen3-8b-dflash`, matching
-`--served-model-name`.
-
-Run speculative eval:
+运行 speculative eval：
 
 ```bash
 python scripts/eval.py \
@@ -177,54 +373,13 @@ python scripts/eval.py \
   --mode speculative
 ```
 
-Outputs:
+## HTTP Benchmark
 
-```text
-outputs/eval/qwen3_8b_dflash_vllm_compare/
-├── config.json
-├── metrics.json
-├── speculative_results.jsonl
-└── traces.jsonl
-```
-
-## Comparing Completed Runs
-
-Use `compare-results` after running baseline and DFlash separately:
+对运行中的 SGLang server 做 benchmark：
 
 ```bash
-python scripts/eval.py compare-results \
-  --baseline-dir outputs/eval/qwen3_8b_vllm_baseline \
-  --speculative-dir outputs/eval/qwen3_8b_dflash_vllm_compare \
-  --output-dir outputs/eval/qwen3_8b_baseline_vs_dflash
-```
-
-Output:
-
-```text
-outputs/eval/qwen3_8b_baseline_vs_dflash/
-└── comparison.json
-```
-
-Current GSM8K 16-sample result:
-
-```text
-baseline output_tps:    75.38 tok/s
-DFlash output_tps:     185.48 tok/s
-speedup_vs_baseline:     2.46x
-latency_mean reduction: 59.58%
-```
-
-`acceptance_rate` is currently `null` because the vLLM OpenAI-compatible response
-does not expose DFlash acceptance statistics. DFlash is still active when vLLM is
-started with `SpeculativeConfig(method='dflash', num_spec_tokens=15)`, and the
-speedup confirms that the speculative backend path is being used.
-
-## CLI Summary
-
-Run an HTTP benchmark against a running SGLang server:
-
-```bash
-python -m rexspec.benchmark --backend sglang \
+python -m rexspec.benchmark \
+  --backend sglang \
   --base-url http://127.0.0.1:30000 \
   --model Qwen/Qwen3.5-35B-A3B \
   --dataset gsm8k \
@@ -233,13 +388,11 @@ python -m rexspec.benchmark --backend sglang \
   --enable-thinking
 ```
 
-This writes `config.json`, `metrics.json`, and `results.jsonl` under
-`outputs/benchmark/` unless `--output-dir` is provided.
-
-Run an HTTP benchmark against a running vLLM OpenAI-compatible server:
+对运行中的 vLLM OpenAI-compatible server 做 benchmark：
 
 ```bash
-python -m rexspec.benchmark --backend vllm \
+python -m rexspec.benchmark \
+  --backend vllm \
   --base-url http://127.0.0.1:8000 \
   --model Qwen/Qwen3.5-35B-A3B \
   --dataset gsm8k \
@@ -248,45 +401,23 @@ python -m rexspec.benchmark --backend vllm \
   --enable-thinking
 ```
 
-Run a local Transformers baseline benchmark:
+输出默认写到：
 
-```bash
-python -m rexspec.benchmark --backend transformers \
-  --model Qwen/Qwen3-8B \
-  --dataset gsm8k \
-  --num-prompts 16 \
-  --max-new-tokens 1024
+```text
+outputs/benchmark/
 ```
 
-Run a local Transformers DFlash benchmark:
+包含：
 
-```bash
-python -m rexspec.benchmark --backend transformers \
-  --model Qwen/Qwen3-8B \
-  --spec-algo dflash \
-  --spec-model z-lab/Qwen3-8B-DFlash-b16 \
-  --dataset gsm8k \
-  --num-prompts 16 \
-  --max-new-tokens 1024
+```text
+config.json
+metrics.json
+results.jsonl
 ```
 
-Run an eval config:
+## 结果对比
 
-```bash
-python scripts/eval.py run \
-  --config configs/eval/qwen3_8b_vllm_baseline.yaml \
-  --mode baseline
-```
-
-The legacy form is also supported:
-
-```bash
-python scripts/eval.py \
-  --config configs/eval/qwen3_8b_vllm_baseline.yaml \
-  --mode baseline
-```
-
-Compare existing outputs:
+对比已完成的 baseline 和 speculative eval：
 
 ```bash
 python scripts/eval.py compare-results \
@@ -294,3 +425,49 @@ python scripts/eval.py compare-results \
   --speculative-dir outputs/eval/qwen3_8b_dflash_vllm_compare \
   --output-dir outputs/eval/qwen3_8b_baseline_vs_dflash
 ```
+
+输出：
+
+```text
+outputs/eval/qwen3_8b_baseline_vs_dflash/
+└── comparison.json
+```
+
+## 主要目录
+
+```text
+scripts/
+├── prepare_data.py
+├── extract_hidden_states.py
+├── train.py
+└── eval.py
+
+src/rexspec/
+├── data/
+├── train/
+├── models/dflash/
+├── backends/
+├── benchmark/
+└── eval/
+
+configs/eval/
+docs/
+outputs/
+cache/
+```
+
+关键模块：
+
+- `rexspec.data.dflash`：DFlash 数据准备和 hidden-state cache。
+- `rexspec.train.dflash`：DFlash 离线训练器。
+- `rexspec.models.dflash`：DFlash 模型、layer 选择和 generation 逻辑。
+- `rexspec.backends`：Transformers、vLLM、SGLang backend。
+- `rexspec.eval`：评测、metrics、结果对比。
+
+## 注意事项
+
+- 训练数据抽取目前使用 `--backend transformers`。
+- `--backend sglang` 在 hidden-state extraction 中仍是预留参数，因为标准 SGLang API 不暴露逐层 hidden states。
+- 训练 cache 的 `target_layer_ids` 必须和训练时 draft config 匹配。
+- 如果重新选择 `target_layer_ids`，需要重新抽取 target hidden states。
+- `target_layer_ids=[1,9,17,25,33]` 中的 33 是 high anchor layer，不是 verifier；verifier 使用的是 target model 最终 hidden state。
