@@ -12,8 +12,6 @@ from .base import (
 )
 from .config import DFlashConfig, DFlashTrainingConfig
 
-from .qwen3.model import Qwen3DFlashDraftModel
-
 __all__ = [
     "DFlashConfig",
     "DFlashDraftInputs",
@@ -27,3 +25,11 @@ __all__ = [
     "sample_tokens",
     "Qwen3DFlashDraftModel"
 ]
+
+
+def __getattr__(name: str):
+    if name == "Qwen3DFlashDraftModel":
+        from .qwen3.model import Qwen3DFlashDraftModel
+
+        return Qwen3DFlashDraftModel
+    raise AttributeError(name)
