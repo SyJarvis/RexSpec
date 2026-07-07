@@ -102,7 +102,9 @@ def run_http_benchmark(args: argparse.Namespace) -> dict[str, Any]:
     if not benchmark_prompts:
         raise ValueError("No benchmark prompts available after warmup.")
 
-    for sample, request_input in warmup_prompts:
+    from tqdm.auto import tqdm
+
+    for sample, request_input in tqdm(warmup_prompts, desc="warmup", unit="req"):
         _send_http(args, request_input, max_new_tokens=min(args.max_new_tokens, 16))
 
     started_at = time.perf_counter()
@@ -245,7 +247,10 @@ def _run_concurrent_http(
     args: argparse.Namespace,
     prompts: list[tuple[BenchmarkSample, Any]],
 ) -> list[BenchmarkRequestResult]:
+    from tqdm.auto import tqdm
+
     results: list[BenchmarkRequestResult] = []
+    accept_lengths: list[float] = []
     with ThreadPoolExecutor(max_workers=args.concurrency) as pool:
         futures = {
             pool.submit(
@@ -256,8 +261,20 @@ def _run_concurrent_http(
             ): sample.prompt_id
             for sample, request_input in prompts
         }
-        for future in as_completed(futures):
-            results.append(future.result())
+        with tqdm(total=len(futures), desc="benchmark", unit="req") as pbar:
+            for future in as_completed(futures):
+                result = future.result()
+                results.append(result)
+                meta = result.meta_info or {}
+                last_acc = meta.get("spec_accept_length")
+                if last_acc is not None:
+                    accept_lengths.append(float(last_acc))
+                    pbar.set_postfix(
+                        last_acc=f"{float(last_acc):.2f}",
+                        mean_acc=f"{statistics.fmean(accept_lengths):.2f}",
+                        refresh=False,
+                    )
+                pbar.update(1)
     results.sort(key=lambda result: result.prompt_id)
     return results
 
@@ -515,15 +532,20 @@ def _print_summary(metrics: dict[str, Any]) -> None:
     print(f"Dataset:       {metrics['dataset']}")
     print(f"Num prompts:   {metrics['num_prompts']}")
     print(f"Concurrency:   {metrics['concurrency']}")
-    print(f"Wall time:     {_fmt(metrics['wall_time_s'])} s")
-    print(f"Output tokens: {_fmt(metrics['output_tokens'])}")
-    print(f"Output TPS:    {_fmt(metrics['output_tps'])} tok/s")
-    print(f"Latency mean:  {_fmt(metrics['latency_mean'])} s")
-    print(f"Latency p50:   {_fmt(metrics['latency_p50'])} s")
-    print(f"Latency p95:   {_fmt(metrics['latency_p95'])} s")
-    if metrics["avg_accept_length"] is not None:
-        print(f"Accept length: {_fmt(metrics['avg_accept_length'])}")
-    if metrics["spec_verify_ct"] is not None:
+    print(f"Wall time:     {_fmt(metrics.get('wall_time_s'))} s")
+    print(f"Output tokens: {_fmt(metrics.get('output_tokens'))}")
+    print(f"Output TPS:    {_fmt(metrics.get('output_tps'))} tok/s")
+    print(f"Latency mean:  {_fmt(metrics.get('latency_mean'))} s")
+    print(f"Latency p50:   {_fmt(metrics.get('latency_p50'))} s")
+    print(f"Latency p95:   {_fmt(metrics.get('latency_p95'))} s")
+    # Accept-length key differs by backend: HTTP path uses "avg_accept_length",
+    # the transformers EvalMetrics path uses "avg_acceptance_length".
+    accept_length = metrics.get("avg_accept_length")
+    if accept_length is None:
+        accept_length = metrics.get("avg_acceptance_length")
+    if accept_length is not None:
+        print(f"Accept length: {_fmt(accept_length)}")
+    if metrics.get("spec_verify_ct") is not None:
         print(f"Spec verify:   {metrics['spec_verify_ct']}")
 
 
