@@ -23,8 +23,10 @@ eval = [
 ]
 train = [
   "datasets",
+  "openai",
   "pyarrow",
   "rich",
+  "safetensors",
   "torch",
   "transformers",
   "tqdm",

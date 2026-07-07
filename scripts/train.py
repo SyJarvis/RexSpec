@@ -8,10 +8,19 @@ from rexspec.train.dflash import DEFAULT_TARGET_MODEL, TrainDFlashArgs, train_df
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Train Qwen3 DFlash from an offline hidden-state cache.")
-    parser.add_argument("--data-dir", required=True, help="Path produced by scripts/extract_hidden_states.py.")
+    parser = argparse.ArgumentParser(description="Train Qwen3 DFlash.")
+    parser.add_argument("--data-dir", default="cache/train/dflash/qwen3_8b_open_perfectblend/target_hidden", help="Path produced by scripts/extract_hidden_states.py.")
     parser.add_argument("--target-model", default=DEFAULT_TARGET_MODEL)
     parser.add_argument("--output-dir", default="outputs/train/dflash_qwen3_8b_open_perfectblend")
+    parser.add_argument("--training-mode", choices=["offline", "online-vllm"], default="offline")
+    parser.add_argument("--tokenized", help="Path to tokenized.arrow. Required for --training-mode online-vllm.")
+    parser.add_argument("--vllm-endpoint", default="http://localhost:8000/v1")
+    parser.add_argument("--vllm-model")
+    parser.add_argument("--hidden-states-dir")
+    parser.add_argument("--include-verifier-last-layer", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--on-generate", choices=["cache", "delete"], default="delete")
+    parser.add_argument("--request-timeout", type=float, default=120.0)
+    parser.add_argument("--max-retries", type=int, default=3)
     parser.add_argument("--num-draft-layers", type=int, default=6)
     parser.add_argument("--target-layer-ids", type=_parse_target_layer_ids)
     parser.add_argument("--block-size", type=int, default=16)
@@ -40,6 +49,15 @@ def main() -> None:
             cache_dir=args.data_dir,
             target_model=args.target_model,
             output_dir=args.output_dir,
+            training_mode=args.training_mode,
+            tokenized=args.tokenized,
+            vllm_endpoint=args.vllm_endpoint,
+            vllm_model=args.vllm_model,
+            hidden_states_dir=args.hidden_states_dir,
+            include_verifier_last_layer=args.include_verifier_last_layer,
+            on_generate=args.on_generate,
+            request_timeout=args.request_timeout,
+            max_retries=args.max_retries,
             num_draft_layers=args.num_draft_layers,
             target_layer_ids=args.target_layer_ids,
             block_size=args.block_size,

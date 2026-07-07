@@ -27,6 +27,7 @@ wandb/
 
 # Experiment outputs
 output/
+outputs/
 lib/
 
 # Model weights
