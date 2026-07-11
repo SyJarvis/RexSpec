@@ -2,7 +2,7 @@
 
 ## 目标
 
-在 RexSpec 的 Transformers 后端（`rexspec/backends/transformers.py` + `rexspec/models/dflash/qwen3/`）上跑通 `Qwen3.5-35B-A3B`（target）+ `Qwen3.5-35B-A3B-DFlash`（draft）的 DFlash 推测解码，并能通过 `scripts/benchmark.py --spec-algo dflash` 拿到非零 acceptance。
+在 RexSpec 的 Transformers 后端（`rexspec/backends/transformers.py` + `rexspec/models/dflash/qwen3/`）上跑通 `Qwen3.5-35B-A3B`（target）+ `Qwen3.5-35B-A3B-DFlash`（draft）的 DFlash 推测解码，并能通过 `python -m rexspec.benchmark --backend transformers --spec-algo dflash` 拿到非零 acceptance。
 
 ## 背景：两个模型的架构事实
 

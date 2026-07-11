@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "rexspec"
-version = "0.1.1"
+version = "0.1.2"
 description = "Training and evaluation framework for speculative decoding methods."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -22,7 +22,14 @@ eval = [
   "tqdm",
 ]
 train = [
+  "datasets",
+  "openai",
+  "pyarrow",
+  "rich",
+  "safetensors",
   "torch",
+  "transformers",
+  "tqdm",
 ]
 
 [tool.setuptools.packages.find]

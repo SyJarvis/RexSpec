@@ -51,21 +51,14 @@
 | Verifier 自动分派 | `_use_qwen35_moe_verifier()` :215–229 | `verifier="auto"` 时按 model_type/architecture 自动选择 qwen3_5_moe 验证器 |
 | Speculative 分支 | `generate_speculative()` :136–158 | qwen3_5_moe 路径：先跑 `run_target_only_check`（可选），再跑 `dflash_generate_qwen35_moe` |
 
-### 3. `scripts/benchmark.py`（新增参数）
-
-| 参数 | 默认值 | 说明 |
-|---|---|---|
-| `--dflash-verifier` | `auto` | `auto`/`qwen3_block`/`qwen35_moe_ar` 三选一 |
-| `--target-only-check-tokens` | `0` | >0 时在 DFlash 生成前跑 N token 的 AR vs HF 一致性校验 |
-
-### 4. `rexspec/models/dflash/qwen3/model.py`（通用路径修复）
+### 3. `rexspec/models/dflash/qwen3/model.py`（通用路径修复）
 
 | 改动 | 说明 |
 |---|---|
 | `block_size` 加载 | `dflash_config` 优先 + 顶层兜底（35B-A3B 的 block_size 在 `dflash_config` 内，8B-b16 在顶层） |
 | `embed_tokens` 路径 | `getattr(target.model, "language_model", target.model).embed_tokens`——qwen3 走 `model.embed_tokens`，qwen3_5_moe 走 `model.language_model.embed_tokens` |
 
-### 5. `rexspec/models/dflash/qwen3/generation.py`（hybrid cache 修复）
+### 4. `rexspec/models/dflash/qwen3/generation.py`（hybrid cache 修复）
 
 `Qwen3_5MoeTextModel.forward` 在 `use_cache and past_key_values is None` 时自建 `DynamicCache(config=self.config)`（hybrid 感知，按 layer_types 创建 `LinearAttentionLayer`/`DynamicLayer`）。原代码外部建无 config 的 `DynamicCache()` 导致 `has_previous_state()` 报错。改为首次传 `None`，从 `output.past_key_values` 捕获复用。
 

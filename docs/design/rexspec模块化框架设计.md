@@ -284,8 +284,29 @@ TargetSignalProvider 类型：
 | --- | --- |
 | TransformersTargetProvider | 本地加载 target 生成 signal |
 | CacheTargetProvider | 从离线 cache 读取 signal |
+| VLLMHiddenStateProvider | 通过 vLLM `extract_hidden_states` + KV connector 在线生成 hidden states |
 | HybridTargetProvider | cache hit 读取，cache miss 在线生成并补写 |
 | BackendTraceProvider | 从 vLLM、SGLang 等后端读取 trace |
+
+当前 DFlash 在线训练使用 `VLLMHiddenStateProvider` 形态：
+
+```text
+tokenized.arrow
+  → train.py 请求 vLLM OpenAI-compatible /v1/completions
+  → vLLM ExampleHiddenStatesConnector 写入 hs_*.safetensors
+  → train.py 读取 hidden_states / token_ids
+  → target_hidden = hidden_states[:, :-1].flatten(1)
+  → verifier_last_hidden = hidden_states[:, -1]
+  → 读完删除或缓存 safetensors
+```
+
+约束：
+
+- vLLM 端通过 `scripts/launch_vllm.py` 启动。
+- `--target-layer-ids` 在 vLLM 端和训练端必须一致。
+- vLLM 端 `--include-last-layer` 会额外 append target 最后一层 hidden state。
+- 训练端 `--include-verifier-last-layer` 表示当前 loss 需要 verifier last hidden states。
+- 当前 DFlash KL 训练依赖 `verifier_last_hidden` 生成 teacher logits，因此在线训练默认必须包含最后一层。
 
 ## 9. Signal Cache
 
@@ -336,6 +357,20 @@ Cache 策略：
 | online | 训练时实时生成 signal |
 | hybrid | 优先读取 cache，miss 时生成并写入 |
 | streaming | 按 shard 流式生成和消费 |
+
+当前已落地的 DFlash 训练策略：
+
+| 策略 | RexSpec 参数 | 行为 |
+| --- | --- | --- |
+| offline | `scripts/train.py --data-dir <target_hidden>` | 从 `extract_hidden_states.py` 生成的 `target_hidden/` 读取 `.pt` shard |
+| online-vllm | `scripts/train.py --training-mode online-vllm` | 从 `tokenized.arrow` 读取 token ids，训练时请求 vLLM 生成临时 hidden states |
+
+在线模式的临时文件策略：
+
+| 参数 | 行为 |
+| --- | --- |
+| `--on-generate delete` | 读取 safetensors 后删除，最省存储 |
+| `--on-generate cache --hidden-states-dir <dir>` | 将 `hs_N.safetensors` 缓存下来，后续 epoch 可复用 |
 
 ## 10. 训练运行时
 
@@ -556,6 +591,32 @@ training:
   max_steps: 10000
 ```
 
+当前脚本化训练入口等价配置：
+
+```bash
+python scripts/train.py \
+  --training-mode online-vllm \
+  --tokenized cache/train/dflash/qwen3_8b_open_perfectblend_5k/tokenized.arrow \
+  --target-model /workspace/research/models/Qwen3-8B \
+  --target-layer-ids 1,9,17,25,33 \
+  --include-verifier-last-layer \
+  --vllm-endpoint http://localhost:8000/v1 \
+  --on-generate delete \
+  --output-dir outputs/train/dflash_qwen3_8b_open_perfectblend_5k_online \
+  --epochs 5 \
+  --device cuda
+```
+
+配套 vLLM hidden-state server：
+
+```bash
+python scripts/launch_vllm.py /workspace/research/models/Qwen3-8B \
+  --hidden-states-path /tmp/rexspec_vllm_hidden_states \
+  --target-layer-ids 1 9 17 25 33 \
+  --include-last-layer \
+  -- --port 8000
+```
+
 EvalRecipe：
 
 ```yaml
@@ -680,7 +741,7 @@ RexSpec first-party 方法作为标准插件实现。
 
 | 方法 | family | candidate_type | 主要信号 |
 | --- | --- | --- | --- |
-| DFlash | external_drafter | block | hidden states、future token labels、logits |
+| DFlash | external_drafter | block | 多层 target hidden states、verifier last hidden、teacher logits |
 | EAGLE-like | external_drafter | block | hidden states、teacher distribution |
 | DDTree / TreeFlash | external_drafter | tree | path labels、acceptance labels、logits |
 | Small Draft LM | external_drafter | block | token labels、teacher distribution |
@@ -714,7 +775,7 @@ RexSpec first-party 方法作为标准插件实现。
 | --- | --- |
 | M1 | 稳定评估 contract，支持自定义 runner 接入和 DFlash first-party 评估 |
 | M2 | 支持 benchmark matrix、quality scoring、comparison report |
-| M3 | 支持 TargetSignalProvider 和 offline signal cache |
-| M4 | 支持 external drafter 训练闭环 |
+| M3 | 支持 TargetSignalProvider、offline signal cache 和 vLLM 在线 hidden-state provider |
+| M4 | 支持 external drafter 训练闭环，DFlash 支持 offline / online-vllm 两种训练模式 |
 | M5 | 支持 tree/path candidate 与 acceptance-aware training |
 | M6 | 支持 integrated predictor 训练与评估 |
