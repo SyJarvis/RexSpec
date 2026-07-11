@@ -38,9 +38,11 @@ class FakeTarget:
             logits[0, 0, 10] = 1.0
         else:
             self._verify_calls += 1
-            logits[0, 0, 20] = 1.0
-            logits[0, 1, 31] = 1.0
-            logits[0, 2, 0] = 1.0
+            logits[0, :, 0] = 1.0
+            if input_ids.shape[1] > 1:
+                logits[0, 1, 20] = 2.0
+            if input_ids.shape[1] > 2:
+                logits[0, 2, 31] = 2.0
         hidden = torch.zeros(input_ids.shape[0], input_ids.shape[1], 4)
         return SimpleNamespace(logits=logits, hidden_states=[hidden, hidden], past_key_values=FakeCache())
 

@@ -4,8 +4,6 @@ import time
 from dataclasses import dataclass, field
 
 import torch
-from transformers import DynamicCache
-
 from rexspec.models.dflash.base import extract_context_feature, sample
 
 
@@ -76,23 +74,17 @@ def dflash_generate(
     )
     position_ids = torch.arange(output_ids.shape[1], device=target.device).unsqueeze(0)
 
-    past_key_values_target = None
-    past_key_values_draft = DynamicCache()
-
     prefill_start = _cuda_time(target.device)
     output = target(
         input_ids,
         position_ids=position_ids[:, :num_input_tokens],
-        past_key_values=past_key_values_target,
-        use_cache=True,
+        use_cache=False,
         logits_to_keep=1,
         output_hidden_states=True,
     )
-    past_key_values_target = output.past_key_values
 
     output_ids[:, :num_input_tokens] = input_ids
     output_ids[:, num_input_tokens : num_input_tokens + 1] = sample(output.logits, temperature)
-    target_hidden = extract_context_feature(output.hidden_states, draft.target_layer_ids)
     time_to_first_token = _cuda_time(target.device) - prefill_start
 
     decode_start = _cuda_time(target.device)
@@ -101,35 +93,44 @@ def dflash_generate(
     start = input_ids.shape[1]
     while start < max_length:
         block_output_ids = output_ids[:, start : start + block_size].clone()
-        block_position_ids = position_ids[:, start : start + block_size]
         noise_embedding = getattr(target.model, "language_model", target.model).embed_tokens(block_output_ids)
+        context_ids = output_ids[:, : start + 1]
+        context_output = target(
+            context_ids,
+            position_ids=position_ids[:, : start + 1],
+            use_cache=False,
+            output_hidden_states=True,
+        )
+        target_hidden = extract_context_feature(context_output.hidden_states, draft.target_layer_ids)
+        ctx_len = target_hidden.shape[1]
+        draft_position_ids = torch.cat(
+            [
+                torch.arange(ctx_len, dtype=torch.long, device=target.device),
+                torch.arange(start, start + block_size, dtype=torch.long, device=target.device),
+            ],
+        ).unsqueeze(0)
         draft_logits = target.lm_head(draft(
             target_hidden=target_hidden,
             noise_embedding=noise_embedding,
-            position_ids=position_ids[:, past_key_values_draft.get_seq_length(): start + block_size],
-            past_key_values=past_key_values_draft,
-            use_cache=True,
+            position_ids=draft_position_ids,
+            use_cache=False,
             is_causal=False,
         )[:, -block_size+1:, :])
-        past_key_values_draft.crop(start)
         block_output_ids[:, 1:] = sample(draft_logits, temperature)
 
+        verify_ids = torch.cat([output_ids[:, :start], block_output_ids], dim=1)
         output = target(
-            block_output_ids,
-            position_ids=block_position_ids,
-            past_key_values=past_key_values_target,
-            use_cache=True,
+            verify_ids,
+            position_ids=position_ids[:, : verify_ids.shape[1]],
+            use_cache=False,
             output_hidden_states=True,
         )
-        past_key_values_target = output.past_key_values
 
-        posterior = sample(output.logits, temperature)
+        posterior = sample(output.logits[:, start : start + block_size, :], temperature)
         acceptance_length = (block_output_ids[:, 1:] == posterior[:, :-1]).cumprod(dim=1).sum(dim=1)[0].item()
         output_ids[:, start : start + acceptance_length + 1] = block_output_ids[:, : acceptance_length + 1]
         output_ids[:, start + acceptance_length + 1] = posterior[:, acceptance_length]
         start += acceptance_length + 1
-        past_key_values_target.crop(start)
-        target_hidden = extract_context_feature(output.hidden_states, draft.target_layer_ids)[:, : acceptance_length + 1, :]
         acceptance_lengths.append(acceptance_length)
         advance_lengths.append(acceptance_length + 1)
         if stop_token_ids is not None:

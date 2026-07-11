@@ -66,7 +66,7 @@ def resolve_dtype(name: str) -> torch.dtype | str:
     }[name]
 
 
-@torch.inference_mode()
+@torch.no_grad()
 def greedy_extend(target, input_ids: torch.Tensor, num_new_tokens: int) -> torch.Tensor:
     output_ids = input_ids
     for _ in range(num_new_tokens):
@@ -98,7 +98,7 @@ def embed_tokens(target, ids: torch.Tensor) -> torch.Tensor:
     return model.embed_tokens(ids)
 
 
-@torch.inference_mode()
+@torch.no_grad()
 def draft_logits_no_cache(
     *,
     draft,
@@ -122,7 +122,7 @@ def draft_logits_no_cache(
     return target.lm_head(hidden[:, -block_size + 1 :, :])
 
 
-@torch.inference_mode()
+@torch.no_grad()
 def draft_logits_cache_prefix(
     *,
     draft,

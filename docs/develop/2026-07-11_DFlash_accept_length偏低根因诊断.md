@@ -2,7 +2,7 @@
 
 ## 一句话摘要
 
-DFlash 推理 accept length 卡在 ~1.0 的根因是**推理时 draft 拿到的 context hidden 与训练时语义不一致**（推理只给上一步 block 的残缺切片，训练给 0..anchor 的完整真实序列 hidden），不是训练数据 continuation 不贴近、也不是 draft 没学会。
+DFlash 推理 accept length 卡在 ~1.0 的根因仍指向**训练/推理 context hidden 语义不一致**，但 2026-07-11 的 context equivalence 追加诊断把问题进一步收窄：不是 draft KV cache 丢历史，而是**当前 anchor 位置的 target hidden 是否参与 draft 计算**与训练不一致。训练用 `0..anchor` 的完整 context hidden；当前推理 cache 路径等价于只预填 `0..anchor-1`，缺少 anchor hidden。
 
 ## 对应方案
 
@@ -77,7 +77,7 @@ dense Qwen3-8B 在 benchmark 走的生成路径是 `dflash_generate`（`adapters
 
 **反常结果**：block_size=2（最短）反而最差。若根因是「block 太大、多步预测难」，block_size=2 应最好。这个反常曲线是 context 不一致的典型特征。
 
-### 第 4 轮：context 语义比对（定位根因）
+### 第 4 轮：context 语义比对（初步定位根因）
 
 精读训练与推理两处 draft 的 context 构造：
 
@@ -96,20 +96,43 @@ draft 看到从位置 0 到 anchor 的**完整真实 token hidden**（prompt + �
 target_hidden = extract_context_feature(output.hidden_states, draft.target_layer_ids)[:, :acceptance_length+1, :]
 ```
 
-draft 只看到**上一步 block 里被接受的那 acceptance_length+1 个（通常 1-2 个）token 的 hidden**。prompt 和所有更早生成 token的 context hidden 完全丢失。
+当时的初步判断是：draft 只看到**上一步 block 里被接受的那 acceptance_length+1 个（通常 1-2 个）token 的 hidden**，prompt 和所有更早生成 token 的 context hidden 完全丢失。
+
+这个判断在方向上抓到了 train/inference context mismatch，但粒度过粗。后续第 5 轮实验修正了“历史完全丢失”的说法。
+
+### 第 5 轮：context equivalence 诊断（修正定位）
+
+追加脚本：`scripts/diagnose_dflash_context_equivalence.py`，结果见：
+
+- `docs/bug/2026-07-11_dflash_context_equivalence_诊断结果.md`
+
+同一个 anchor 下比较三种 draft logits：
+
+| 对比 | max_abs | mean_abs | top1 匹配 |
+|---|---:|---:|---:|
+| `no_anchor_vs_cache_prefix` | **0.000000** | **0.000000** | **15/15** |
+| `full_ctx_vs_no_anchor` | 15.4375 | 0.7604 | 6/15 |
+| `full_ctx_vs_cache_prefix` | 15.4375 | 0.7604 | 6/15 |
+
+结论：
+
+- `no_anchor_vs_cache_prefix` bit 级一致，说明 draft KV cache 增量路径没有丢历史，cache 预填 `0..anchor-1` 与无 cache 的 `0..anchor-1` 完全等价。
+- `full_ctx_vs_no_anchor` 差异很大，说明影响 logits 的关键变量是 **anchor hidden state**。
+- 因此原第 4 轮“prompt 和更早 token context hidden 完全丢失”的表述应修正为：历史 hidden 通过 draft KV cache 保留下来了；真正缺失/不一致的是当前 anchor token 的 target hidden。
 
 ## 根因
 
-**推理时 draft 的 context hidden 与训练语义不一致**：
+**推理时 draft 的 context hidden 与训练语义不一致**，更精确地说是 anchor hidden 不一致：
 
 - 训练用全量 0..anchor 的真实序列 hidden 做 cross-attn 的 KV；
-- 推理用上一步 block 的残缺切片做 KV，丢失了几乎所有历史 context。
+- 推理的 draft cache 路径保留了 0..anchor-1 的历史 context；
+- 但当前 anchor 位置的 target hidden 没有像训练一样参与本轮 draft 计算。
 
-draft 在训练中从未见过「只有残缺 context」的输入分布，推理一遇到就退化。这同时解释了：
+draft 在训练中依赖 `0..anchor`，推理等价于 `0..anchor-1`，这个单 token hidden 的缺口足以显著改变 logits。这同时解释了：
 
 1. loss 持续下降但 accept length 上不去；
 2. target-generated 续训无效（根因不在数据，在推理 context 供给）；
-3. block_size=2 反而最差（短 block 下残缺 context 占比更大）。
+3. block_size=2 反而最差（短 block 下每轮更依赖 anchor 附近的条件信号）。
 
 **次要放大因素**：draft 多步预测衰减（pos1=0.886 → pos5+ <0.3）。block_size=16 的远端 draft token 必然被拒，拉低平均 accept length。但这是放大因素，不是主因。
 
@@ -117,21 +140,22 @@ draft 在训练中从未见过「只有残缺 context」的输入分布，推理
 
 ### 方案 A（推荐）：对齐推理 context
 
-改 `generation.py`，让推理时 draft 拿到与训练一致的完整 context hidden（位置 0..anchor）。
+改 `generation.py`，让推理时 draft 拿到与训练一致的 anchor hidden（位置 0..anchor）。
 
-- 维护一个持续增长的 `full_target_hidden`（prefill 初始化，每步追加新接受 token 的 target hidden）；
-- 每步 draft 用 `full_target_hidden[:, :anchor+1]` 作为 context KV，`use_cache=False` 单次 forward，完全复刻 `_dflash_block_kl`；
-- 注意 anchor token 自身的 hidden 需要先让 target forward 一次才有（训练时全序列 teacher-forced 天然存在，推理需补这一步）。
+- 保留现有 draft KV cache，因为 `no_anchor_vs_cache_prefix` 已证明它与无 cache 历史路径等价；
+- 每轮 draft 前，确保当前 anchor token 的 target hidden 已经进入 draft 可见的 context；
+- 最小验证版可以先用 `use_cache=False` + `0..anchor` full context 复刻 `_dflash_block_kl`，确认 accept length 是否恢复；
+- 若验证有效，再做高效版：只把 anchor hidden 增量注入 draft KV cache，避免每轮 O(L) 重算。
 
 **优点**：最小改动、不重训、复用现有权重。
-**代价**：draft 的 cross-attn 每步 O(L)，需配套缓存 ctx 的 KV 以保持效率（follow-up）。
+**代价**：若先做 full context 验证版，draft 的 cross-attn 每步 O(L)；正式版需要处理 anchor hidden 的增量注入与 cache crop。
 **预期**：accept length 从 ~1 升到 2+（接近第 1-2 轮诊断中 pos1=0.886 的上限）。
 
-实现时 target KV cache 的 crop 逻辑较绕（anchor hidden 的产生时机、verify 前后的 cache 状态），需作为正式任务带 review 完成，不宜在临时脚本里莽。
+实现时 target KV cache 的 crop 逻辑仍较绕，核心是 anchor hidden 的产生时机以及 verify 前后的 cache 状态。先做 correctness-first 的 full context 验证版，再收敛到高效 cache 版。
 
-### 方案 B：对齐训练（让训练也用残缺 context）
+### 方案 B：对齐训练（让训练也缺 anchor hidden）
 
-反向对齐——训练时也用 block 切片 context。改动大、需重训、抛弃现有权重，不推荐。
+反向对齐——训练时也只给 `0..anchor-1`。改动大、需重训、抛弃现有权重，不推荐。
 
 ### 方案 C：降 block_size
 
@@ -141,7 +165,7 @@ draft 在训练中从未见过「只有残缺 context」的输入分布，推理
 
 | 版本 | block_size | Accept length | Output TPS | 结论 |
 |---|---:|---:|---:|---|
-| 当前（final, 残缺 context） | 16 | 0.982 | 79.94 | baseline |
+| 当前（final, 缺 anchor hidden） | 16 | 0.982 | 79.94 | baseline |
 | 当前 | 8 | 1.364 | - | block 扫描 |
 | 当前 | 4 | 1.191 | - | block 扫描 |
 | 当前 | 2 | 0.579 | - | 反常最低 |
@@ -150,9 +174,10 @@ draft 在训练中从未见过「只有残缺 context」的输入分布，推理
 
 ## 后续
 
-1. 按方案 A 实现 `generation.py` 的 context 对齐修复（EnterPlanMode 规划 → 实现 → benchmark 验证）。
+1. 按方案 A 先实现 correctness-first 的 full context 验证版（`0..anchor`，可牺牲速度）→ benchmark 验证 accept length。
 2. 验证通过后，若 accept length 仍受多步衰减限制，再评估降 block_size。
-3. 修复确认后，更新 [[2026-07-10_DFlash_target生成轨迹诊断实验方案]] 的结论指向，避免后续重走「数据 continuation」路线。
+3. full context 验证通过后，再实现高效的 anchor hidden 增量注入版。
+4. 修复确认后，更新 [[2026-07-10_DFlash_target生成轨迹诊断实验方案]] 的结论指向，避免后续重走「数据 continuation」路线。
 
 ## 诊断脚本
 
