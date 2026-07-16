@@ -24,6 +24,8 @@ class EvalMetrics:
     average_accepted_tokens: float | None = None
     avg_acceptance_length: float | None = None
     avg_advance_length: float | None = None
+    target_forward_count: int | None = None
+    target_forwards_per_output_token: float | None = None
     speedup_vs_baseline: float | None = None
     quality_score: float | None = None
     benchmark_accuracy: float | None = None
@@ -53,6 +55,11 @@ def aggregate_results(results: list[GenerationResult]) -> EvalMetrics:
         for result in results
         if result.trace is not None and result.trace.steps is not None
     )
+    target_forward_count = _sum_optional(
+        result.backend_metrics.get("target_forward_count")
+        for result in results
+        if result.backend_metrics.get("target_forward_count") is not None
+    )
     avg_acceptance_length = (accepted / steps) if accepted is not None and steps not in {None, 0} else None
 
     return EvalMetrics(
@@ -71,6 +78,12 @@ def aggregate_results(results: list[GenerationResult]) -> EvalMetrics:
         avg_advance_length=(
             (accepted + steps) / steps
             if accepted is not None and steps not in {None, 0}
+            else None
+        ),
+        target_forward_count=target_forward_count,
+        target_forwards_per_output_token=(
+            target_forward_count / output_tokens
+            if target_forward_count is not None and output_tokens not in {None, 0}
             else None
         ),
     )

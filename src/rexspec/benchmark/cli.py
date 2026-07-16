@@ -45,7 +45,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--base-url", default=None)
     parser.add_argument("--model", required=True)
     parser.add_argument("--dataset", required=True)
-    parser.add_argument("--spec-algo", choices=["dflash"], default=None)
+    parser.add_argument("--spec-algo", choices=["dflash", "dflash_base"], default=None)
     parser.add_argument("--spec-model", default=None)
     parser.add_argument("--model-hub", choices=["huggingface", "hf", "modelscope", "ms"], default=None)
     parser.add_argument("--num-prompts", type=int, default=128)
@@ -154,14 +154,16 @@ def run_transformers_benchmark(args: argparse.Namespace) -> dict[str, Any]:
 def _build_transformers_eval_config(args: argparse.Namespace) -> EvalConfig:
     target_model = resolve_model_path(args.model, model_hub=args.model_hub)
     draft_model = resolve_model_path(args.spec_model, model_hub=args.model_hub)
-    if args.spec_algo == "dflash" and draft_model is None:
-        raise ValueError("--spec-model is required when --spec-algo dflash is used.")
+    if args.spec_algo in {"dflash", "dflash_base"} and draft_model is None:
+        raise ValueError(
+            f"--spec-model is required when --spec-algo {args.spec_algo} is used."
+        )
 
     output_dir = args.output_dir or str(_default_output_dir(args))
     method = MethodConfig()
-    if args.spec_algo == "dflash":
+    if args.spec_algo in {"dflash", "dflash_base"}:
         method = MethodConfig(
-            name="dflash",
+            name=args.spec_algo,
             family="external_drafter",
             candidate_type="block",
             draft_checkpoint=draft_model,

@@ -154,6 +154,9 @@ class TransformersBackend(InferenceBackend):
                 "acceptance_rate": generation.stats.acceptance_rate,
                 "avg_acceptance_length": generation.stats.avg_acceptance_length,
                 "avg_advance_length": generation.stats.avg_advance_length,
+                "target_forward_count": getattr(
+                    generation.stats, "target_forward_count", None
+                ),
             },
             artifacts=artifacts,
         )

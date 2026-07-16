@@ -12,6 +12,8 @@ import re
 import shutil
 import sys
 import time
+from collections import deque
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
@@ -33,6 +35,7 @@ DEFAULT_TARGET_MODEL = "Qwen/Qwen3-8B"
 @dataclass(slots=True)
 class TrainDFlashArgs:
     cache_dir: str
+    dflash_variant: str = "dflash"
     target_model: str = DEFAULT_TARGET_MODEL
     output_dir: str = "outputs/train/dflash_qwen3_8b_open_perfectblend"
     training_mode: str = "offline"
@@ -44,6 +47,7 @@ class TrainDFlashArgs:
     on_generate: str = "delete"
     request_timeout: float = 120.0
     max_retries: int = 3
+    prefetch_depth: int = 2
     num_draft_layers: int = 6
     target_layer_ids: list[int] | None = None
     block_size: int = 16
@@ -67,7 +71,27 @@ class TrainDFlashArgs:
     log_every: int = 10
     wandb_project: str | None = None
     wandb_run_name: str | None = None
+    wandb_run_id: str | None = None
+    wandb_resume: str = "allow"
     resume_from: str | None = None
+
+
+@dataclass(slots=True)
+class _TrainerProgress:
+    global_step: int = 0
+    consumed_samples_by_rank: list[int] | None = None
+    seen_samples_by_rank: list[int] | None = None
+    wandb_run_id: str | None = None
+
+    def consumed_samples(self, rank: int) -> int:
+        return _rank_counter(self.consumed_samples_by_rank, rank)
+
+    def seen_samples(self, rank: int) -> int:
+        return _rank_counter(self.seen_samples_by_rank, rank)
+
+    @property
+    def global_seen_samples(self) -> int:
+        return sum(self.seen_samples_by_rank or [])
 
 
 @dataclass(slots=True)
@@ -160,6 +184,37 @@ def _reduce_step_stats(
     return mean_loss, global_seen, global_anchors
 
 
+def _gather_rank_counters(
+    consumed_samples: int,
+    seen_samples: int,
+    *,
+    torch_module: Any,
+    dist_ctx: _DistributedContext,
+    device: Any,
+) -> tuple[list[int], list[int]]:
+    if not dist_ctx.is_distributed:
+        return [consumed_samples], [seen_samples]
+    local = torch_module.tensor(
+        [consumed_samples, seen_samples],
+        device=device,
+        dtype=torch_module.long,
+    )
+    gathered = [torch_module.zeros_like(local) for _ in range(dist_ctx.world_size)]
+    torch_module.distributed.all_gather(gathered, local)
+    return (
+        [int(item[0].item()) for item in gathered],
+        [int(item[1].item()) for item in gathered],
+    )
+
+
+def _rank_counter(values: list[int] | None, rank: int) -> int:
+    if not values:
+        return 0
+    if rank >= len(values):
+        raise ValueError(f"Checkpoint has counters for {len(values)} ranks, but current rank is {rank}.")
+    return int(values[rank])
+
+
 def _sample_is_trainable(entry: dict[str, Any], block_size: int, rollout_steps: int) -> bool:
     """Predict whether _train_sample can produce a loss for this sample.
 
@@ -182,7 +237,13 @@ def _sample_is_trainable(entry: dict[str, Any], block_size: int, rollout_steps: 
     return False
 
 
-def _iter_rank_samples(index: list[dict[str, Any]], seed: int, dist_ctx: _DistributedContext):
+def _iter_rank_samples(
+    index: list[dict[str, Any]],
+    seed: int,
+    dist_ctx: _DistributedContext,
+    *,
+    skip_samples: int = 0,
+):
     """Yield this rank's disjoint slice of a deterministic per-epoch shuffle.
 
     All ranks build the same shuffled order (seeded by seed + epoch) and take a
@@ -192,12 +253,22 @@ def _iter_rank_samples(index: list[dict[str, Any]], seed: int, dist_ctx: _Distri
     """
 
     total = len(index)
+    shard_size = len(range(dist_ctx.rank, total, dist_ctx.world_size))
+    if shard_size == 0:
+        raise ValueError(f"Rank {dist_ctx.rank} has no samples in a dataset of size {total}.")
+    remaining_skip = max(skip_samples, 0)
     epoch = 0
     while True:
+        if remaining_skip >= shard_size:
+            remaining_skip -= shard_size
+            epoch += 1
+            continue
         order = list(range(total))
         random.Random(seed + epoch).shuffle(order)
-        for pos in range(dist_ctx.rank, total, dist_ctx.world_size):
+        start = dist_ctx.rank + remaining_skip * dist_ctx.world_size
+        for pos in range(start, total, dist_ctx.world_size):
             yield index[order[pos]]
+        remaining_skip = 0
         epoch += 1
 
 
@@ -216,7 +287,6 @@ def train_dflash(args: TrainDFlashArgs) -> Path:
     try:
         from tqdm import tqdm
         from transformers import AutoConfig, AutoModelForCausalLM
-        from rexspec.models.dflash.qwen3 import Qwen3DFlashDraftModel
     except ModuleNotFoundError as exc:
         raise ModuleNotFoundError("DFlash training requires `transformers` and `tqdm`.") from exc
 
@@ -230,6 +300,12 @@ def train_dflash(args: TrainDFlashArgs) -> Path:
         raise ValueError("training_mode must be 'offline' or 'online-vllm'.")
     if args.on_generate not in {"cache", "delete"}:
         raise ValueError("on_generate must be 'cache' or 'delete'.")
+    if args.prefetch_depth < 0:
+        raise ValueError("prefetch_depth must be >= 0.")
+    if args.wandb_resume not in {"allow", "must", "never"}:
+        raise ValueError("wandb_resume must be one of: allow, must, never.")
+    if args.dflash_variant not in {"dflash", "dflash_base"}:
+        raise ValueError("dflash_variant must be 'dflash' or 'dflash_base'.")
     if args.training_mode == "online-vllm" and not args.include_verifier_last_layer:
         raise ValueError(
             "DFlash KL training requires verifier last hidden states. "
@@ -250,7 +326,7 @@ def train_dflash(args: TrainDFlashArgs) -> Path:
     output_dir = Path(args.output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
     log_path = output_dir / "train_log.jsonl"
-    wandb_run = _init_wandb(args) if dist_ctx.is_main else None
+    wandb_run = None
     cache_dir = Path(args.cache_dir)
     cache_manifest = _read_optional_json(cache_dir / "manifest.json") if args.training_mode == "offline" else {}
 
@@ -279,10 +355,12 @@ def train_dflash(args: TrainDFlashArgs) -> Path:
     if lm_head is None:
         lm_head = target.lm_head
 
+    draft_model_class = _resolve_draft_model_class(args.dflash_variant)
     draft_config = _build_draft_config(target_config, args, target_layer_ids)
-    draft = Qwen3DFlashDraftModel(draft_config).to(device=device, dtype=dtype)
+    draft = draft_model_class(draft_config).to(device=device, dtype=dtype)
     if args.resume_from:
-        resumed = Qwen3DFlashDraftModel.from_pretrained(
+        _validate_resume_variant(args.resume_from, args.dflash_variant, AutoConfig)
+        resumed = draft_model_class.from_pretrained(
             args.resume_from, torch_dtype=dtype
         ).to(device=device, dtype=dtype)
         draft.load_state_dict(resumed.state_dict())
@@ -360,19 +438,43 @@ def train_dflash(args: TrainDFlashArgs) -> Path:
         )
 
     draft.train()
-    global_step = 0
+    progress_state = _TrainerProgress()
     if args.resume_from and ds_engine is None:
-        global_step = _restore_trainer_state(
+        progress_state = _restore_trainer_state(
             args.resume_from,
             optimizer,
             scheduler,
+            batch_size=args.batch_size,
+            world_size=dist_ctx.world_size,
             torch_module=torch_module,
             is_main=dist_ctx.is_main,
         )
+    global_step = progress_state.global_step
+    if dist_ctx.is_main and args.resume_from:
+        _reconcile_train_log_for_resume(log_path, global_step)
+    if progress_state.wandb_run_id and args.wandb_run_id is None:
+        args.wandb_run_id = progress_state.wandb_run_id
+    if dist_ctx.is_main:
+        wandb_run = _init_wandb(args)
     optimizer.zero_grad(set_to_none=True)
     train_start = time.perf_counter()
-    seen_samples = 0
-    sample_iter = _iter_rank_samples(index, args.seed, dist_ctx)
+    consumed_samples = progress_state.consumed_samples(dist_ctx.rank)
+    seen_samples = progress_state.seen_samples(dist_ctx.rank)
+    initial_global_seen = progress_state.global_seen_samples
+    sample_iter = _iter_rank_samples(
+        index,
+        args.seed,
+        dist_ctx,
+        skip_samples=consumed_samples,
+    )
+    sample_loader = _TrainingSampleLoader(
+        sample_iter,
+        source,
+        device=device,
+        dtype=dtype,
+        torch_module=torch_module,
+        prefetch_depth=args.prefetch_depth if args.training_mode == "online-vllm" else 0,
+    )
 
     # Drive the loop by a fixed count of optimizer steps, each preceded by
     # exactly batch_size micro-steps. Every rank runs the same number of
@@ -391,19 +493,27 @@ def train_dflash(args: TrainDFlashArgs) -> Path:
                 loss_val = None
                 attempts = 0
                 while loss_val is None:
-                    entry = next(sample_iter)
-                    loss_val = _train_sample(
-                        entry,
-                        source,
-                        draft,
-                        embed,
-                        lm_head,
-                        args,
-                        device,
-                        dtype,
-                        torch_module,
-                        max_anchors,
-                    )
+                    prepared = next(sample_loader)
+                    consumed_samples += 1
+                    if prepared.fetch_error is not None:
+                        print(
+                            "[warn] skipping sample after hidden-state fetch failure: "
+                            f"{prepared.fetch_error}",
+                            file=sys.stderr,
+                        )
+                    else:
+                        loss_val = _train_sample(
+                            prepared.entry,
+                            prepared.shard,
+                            draft,
+                            embed,
+                            lm_head,
+                            args,
+                            device,
+                            dtype,
+                            torch_module,
+                            max_anchors,
+                        )
                     attempts += 1
                     if loss_val is None and attempts >= _MAX_INVALID_REDRAWS:
                         raise RuntimeError(
@@ -448,7 +558,7 @@ def train_dflash(args: TrainDFlashArgs) -> Path:
                     "anchors": int(global_anchors),
                     "world_size": dist_ctx.world_size,
                     "elapsed_sec": elapsed,
-                    "samples_per_sec": global_seen / max(elapsed, 1e-8),
+                    "samples_per_sec": (global_seen - initial_global_seen) / max(elapsed, 1e-8),
                     "rollout_steps": args.rollout_steps,
                     "dflash_decay_gamma": args.dflash_decay_gamma,
                 }
@@ -465,16 +575,31 @@ def train_dflash(args: TrainDFlashArgs) -> Path:
                         lr=f"{lr:.2e}",
                     )
             if args.save_every > 0 and global_step % args.save_every == 0:
+                consumed_by_rank, seen_by_rank = _gather_rank_counters(
+                    consumed_samples,
+                    seen_samples,
+                    torch_module=torch_module,
+                    dist_ctx=dist_ctx,
+                    device=device,
+                )
                 _barrier(torch_module)
                 if dist_ctx.is_main:
                     ckpt_dir = output_dir / f"checkpoint-{global_step:06d}"
                     _save_checkpoint(_unwrap_model(draft), draft_config, ckpt_dir)
                     if ds_engine is None:
                         _save_trainer_state(
-                            ckpt_dir, optimizer, scheduler, global_step, torch_module
+                            ckpt_dir,
+                            optimizer,
+                            scheduler,
+                            global_step,
+                            torch_module,
+                            consumed_samples_by_rank=consumed_by_rank,
+                            seen_samples_by_rank=seen_by_rank,
+                            wandb_run_id=getattr(wandb_run, "id", None),
                         )
                 _barrier(torch_module)
     finally:
+        sample_loader.close()
         progress.close()
 
     _barrier(torch_module)
@@ -493,7 +618,7 @@ def train_dflash(args: TrainDFlashArgs) -> Path:
 
 def _train_sample(
     entry: dict[str, Any],
-    source: "_HiddenStateSource",
+    shard: dict[str, Any],
     draft: Any,
     embed: Any,
     lm_head: Any,
@@ -510,16 +635,8 @@ def _train_sample(
     seq_len = len(input_ids)
 
     id_tensor = torch_module.tensor(input_ids, dtype=torch_module.long, device=device)
-    try:
-        shard = source.load(entry, device=device, dtype=dtype, torch_module=torch_module)
-    except _HiddenStateFetchError as exc:
-        # Transient vLLM failure: skip this sample so the loop re-draws another,
-        # instead of crashing the whole run. Every rank still does exactly one
-        # real backward per micro-step, so DDP gradient sync stays aligned.
-        print(f"[warn] skipping sample after hidden-state fetch failure: {exc}", file=sys.stderr)
-        return None
-    hidden = shard["target_hidden"].to(dtype)
-    verifier_last_hidden = shard["verifier_last_hidden"].to(dtype)
+    hidden = shard["target_hidden"].to(device=device, dtype=dtype)
+    verifier_last_hidden = shard["verifier_last_hidden"].to(device=device, dtype=dtype)
     signal_len = min(seq_len, int(hidden.shape[0]), int(verifier_last_hidden.shape[0]))
     if signal_len < args.block_size + 1:
         return None
@@ -534,8 +651,9 @@ def _train_sample(
         return None
 
     losses: list[float] = []
+    loss_fn = _resolve_block_loss(args.dflash_variant)
     for anchor in anchors:
-        loss = _dflash_block_kl(
+        loss = loss_fn(
             id_tensor=id_tensor,
             target_hidden=hidden,
             verifier_last_hidden=verifier_last_hidden,
@@ -682,11 +800,54 @@ def _build_draft_config(target_config: Any, args: TrainDFlashArgs, target_layer_
     cfg.num_target_layers = target_config.num_hidden_layers
     cfg.layer_types = ["full_attention"] * args.num_draft_layers
     cfg.dflash_config = {
+        "variant": args.dflash_variant,
         "target_layer_ids": target_layer_ids,
         "block_size": args.block_size,
         "mask_token_id": args.mask_token_id,
     }
+    cfg.architectures = [
+        "DFlashBaseDraftModel"
+        if args.dflash_variant == "dflash_base"
+        else "Qwen3DFlashDraftModel"
+    ]
     return cfg
+
+
+def _resolve_draft_model_class(variant: str) -> Any:
+    if variant == "dflash_base":
+        from rexspec.reference.dflash_base.qwen3 import DFlashBaseDraftModel
+
+        return DFlashBaseDraftModel
+    from rexspec.models.dflash.qwen3 import Qwen3DFlashDraftModel
+
+    return Qwen3DFlashDraftModel
+
+
+def _resolve_block_loss(variant: str) -> Any:
+    if variant == "dflash_base":
+        from rexspec.reference.dflash_base.qwen3 import dflash_base_block_kl
+
+        return dflash_base_block_kl
+    return _dflash_block_kl
+
+
+def _validate_resume_variant(resume_from: str, variant: str, auto_config: Any) -> None:
+    config = auto_config.from_pretrained(resume_from, trust_remote_code=True)
+    dflash_config = getattr(config, "dflash_config", {}) or {}
+    saved_variant = dflash_config.get("variant")
+    looks_like_base = (
+        int(getattr(config, "num_hidden_layers", -1)) == 5
+        and int(dflash_config.get("mask_token_id", -1)) == 151669
+    )
+    if variant == "dflash_base":
+        from rexspec.reference.dflash_base.config import DFLASH_BASE_CONTRACT
+
+        DFLASH_BASE_CONTRACT.validate_model_config(config)
+        return
+    if saved_variant == "dflash_base" or looks_like_base:
+        raise ValueError(
+            "Cannot resume a dflash_base checkpoint with dflash_variant='dflash'."
+        )
 
 
 class _HiddenStateFetchError(RuntimeError):
@@ -868,6 +1029,83 @@ class _VLLMOnlineHiddenStateSource(_HiddenStateSource):
         lock_path.unlink(missing_ok=True)
 
 
+@dataclass(slots=True)
+class _PreparedSample:
+    entry: dict[str, Any]
+    shard: dict[str, Any]
+    fetch_error: _HiddenStateFetchError | None = None
+
+
+class _TrainingSampleLoader:
+    """Load samples in order, optionally overlapping online fetch with training."""
+
+    def __init__(
+        self,
+        sample_iter: Any,
+        source: _HiddenStateSource,
+        *,
+        device: Any,
+        dtype: Any,
+        torch_module: Any,
+        prefetch_depth: int,
+    ) -> None:
+        self._sample_iter = sample_iter
+        self._source = source
+        self._device = device
+        self._dtype = dtype
+        self._torch_module = torch_module
+        self._executor: ThreadPoolExecutor | None = None
+        self._pending: deque[Future[_PreparedSample]] = deque()
+        if prefetch_depth > 0:
+            self._executor = ThreadPoolExecutor(
+                max_workers=1,
+                thread_name_prefix="dflash-hidden-prefetch",
+            )
+            for _ in range(prefetch_depth):
+                self._submit_one()
+
+    def __iter__(self) -> "_TrainingSampleLoader":
+        return self
+
+    def __next__(self) -> _PreparedSample:
+        if self._executor is None:
+            entry = next(self._sample_iter)
+            return self._prepare(entry, self._device)
+        if not self._pending:
+            raise StopIteration
+        future = self._pending.popleft()
+        self._submit_one()
+        return future.result()
+
+    def close(self) -> None:
+        if self._executor is None:
+            return
+        self._executor.shutdown(wait=True, cancel_futures=True)
+        self._pending.clear()
+        self._executor = None
+
+    def _submit_one(self) -> None:
+        if self._executor is None:
+            return
+        try:
+            entry = next(self._sample_iter)
+        except StopIteration:
+            return
+        self._pending.append(self._executor.submit(self._prepare, entry, "cpu"))
+
+    def _prepare(self, entry: dict[str, Any], device: Any) -> _PreparedSample:
+        try:
+            shard = self._source.load(
+                entry,
+                device=device,
+                dtype=self._dtype,
+                torch_module=self._torch_module,
+            )
+        except _HiddenStateFetchError as exc:
+            return _PreparedSample(entry=entry, shard={}, fetch_error=exc)
+        return _PreparedSample(entry=entry, shard=shard)
+
+
 def _build_hidden_state_source(
     args: TrainDFlashArgs,
     cache_dir: Path,
@@ -911,6 +1149,7 @@ def _print_train_summary(
         ("cache_dir", str(cache_dir) if training_mode == "offline" else "n/a"),
         ("tokenized", str(args.tokenized) if args.tokenized else "n/a"),
         ("vllm_endpoint", args.vllm_endpoint if training_mode == "online-vllm" else "n/a"),
+        ("prefetch_depth", str(args.prefetch_depth) if training_mode == "online-vllm" else "n/a"),
         ("hidden_states_dir", str(args.hidden_states_dir) if args.hidden_states_dir else "n/a"),
         ("include_verifier_last_layer", str(args.include_verifier_last_layer)),
         ("output_dir", str(output_dir)),
@@ -968,6 +1207,21 @@ def _append_jsonl(path: Path, row: dict[str, Any]) -> None:
         handle.write(json.dumps(row, ensure_ascii=False) + "\n")
 
 
+def _reconcile_train_log_for_resume(path: Path, global_step: int) -> None:
+    """Drop post-checkpoint rows and collapse duplicate steps before resuming."""
+
+    if not path.exists():
+        return
+    rows_by_step: dict[int, dict[str, Any]] = {}
+    for row in _read_jsonl(path):
+        step = row.get("step")
+        if isinstance(step, int) and step <= global_step:
+            rows_by_step[step] = row
+    with path.open("w", encoding="utf-8") as handle:
+        for step in sorted(rows_by_step):
+            handle.write(json.dumps(rows_by_step[step], ensure_ascii=False) + "\n")
+
+
 def _current_lr(optimizer: Any) -> float:
     try:
         return float(optimizer.param_groups[0]["lr"])
@@ -991,12 +1245,31 @@ def _init_wandb(args: TrainDFlashArgs) -> Any | None:
         import wandb
     except ModuleNotFoundError as exc:
         raise ModuleNotFoundError("wandb logging requires the `wandb` package.") from exc
+    run_id = _resolve_wandb_run_id(args, wandb)
     return wandb.init(
         project=args.wandb_project,
         name=args.wandb_run_name,
+        id=run_id,
+        resume=args.wandb_resume,
         config=asdict(args),
         dir=args.output_dir,
     )
+
+
+def _resolve_wandb_run_id(args: TrainDFlashArgs, wandb_module: Any) -> str:
+    run_id_path = Path(args.output_dir) / "wandb_run_id.txt"
+    if args.wandb_run_id:
+        run_id = args.wandb_run_id
+    elif run_id_path.exists():
+        run_id = run_id_path.read_text(encoding="utf-8").strip()
+        if not run_id:
+            raise ValueError(f"WandB run ID file is empty: {run_id_path}")
+    else:
+        run_id = str(wandb_module.util.generate_id())
+    run_id_path.parent.mkdir(parents=True, exist_ok=True)
+    run_id_path.write_text(run_id + "\n", encoding="utf-8")
+    args.wandb_run_id = run_id
+    return run_id
 
 
 def _read_jsonl(path: Path) -> list[dict[str, Any]]:
@@ -1059,7 +1332,15 @@ def _save_checkpoint(model: Any, config: Any, output_dir: Path) -> None:
 
 
 def _save_trainer_state(
-    output_dir: Path, optimizer: Any, scheduler: Any, global_step: int, torch_module: Any
+    output_dir: Path,
+    optimizer: Any,
+    scheduler: Any,
+    global_step: int,
+    torch_module: Any,
+    *,
+    consumed_samples_by_rank: list[int],
+    seen_samples_by_rank: list[int],
+    wandb_run_id: str | None,
 ) -> None:
     """Persist optimizer/scheduler/step so a later run can resume exactly."""
 
@@ -1068,6 +1349,9 @@ def _save_trainer_state(
             "global_step": global_step,
             "optimizer": optimizer.state_dict(),
             "scheduler": scheduler.state_dict(),
+            "consumed_samples_per_rank": consumed_samples_by_rank,
+            "seen_samples_per_rank": seen_samples_by_rank,
+            "wandb_run_id": wandb_run_id,
         },
         output_dir / "trainer_state.pt",
     )
@@ -1083,9 +1367,11 @@ def _restore_trainer_state(
     optimizer: Any,
     scheduler: Any,
     *,
+    batch_size: int,
+    world_size: int,
     torch_module: Any,
     is_main: bool,
-) -> int:
+) -> _TrainerProgress:
     """Restore optimizer/scheduler/step from a checkpoint.
 
     Exact resume when ``trainer_state.pt`` is present. Otherwise fall back to a
@@ -1100,9 +1386,26 @@ def _restore_trainer_state(
         optimizer.load_state_dict(state["optimizer"])
         scheduler.load_state_dict(state["scheduler"])
         global_step = int(state["global_step"])
+        default_seen = global_step * max(batch_size, 1)
+        consumed = state.get("consumed_samples_per_rank")
+        seen = state.get("seen_samples_per_rank")
+        if consumed is None:
+            consumed = [default_seen] * world_size
+        if seen is None:
+            seen = [default_seen] * world_size
+        if len(consumed) != world_size or len(seen) != world_size:
+            raise ValueError(
+                "Exact resume requires the same world size as the checkpoint: "
+                f"checkpoint={len(consumed)}, current={world_size}."
+            )
         if is_main:
             print(f"[resume] restored optimizer/scheduler, continuing from step {global_step}")
-        return global_step
+        return _TrainerProgress(
+            global_step=global_step,
+            consumed_samples_by_rank=[int(value) for value in consumed],
+            seen_samples_by_rank=[int(value) for value in seen],
+            wandb_run_id=state.get("wandb_run_id"),
+        )
 
     global_step = _infer_step_from_name(resume_from)
     for _ in range(global_step):
@@ -1112,7 +1415,12 @@ def _restore_trainer_state(
             f"[resume] no trainer_state.pt; warm start from step {global_step} "
             "(optimizer moments reset, LR schedule fast-forwarded)"
         )
-    return global_step
+    fallback_samples = global_step * max(batch_size, 1)
+    return _TrainerProgress(
+        global_step=global_step,
+        consumed_samples_by_rank=[fallback_samples] * world_size,
+        seen_samples_by_rank=[fallback_samples] * world_size,
+    )
 
 
 __all__ = [

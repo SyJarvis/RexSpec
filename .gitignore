@@ -44,3 +44,7 @@ lib/
 # Temp
 *.tmp
 .DS_Store
+
+cache/*
+data/*
+outputs/*
