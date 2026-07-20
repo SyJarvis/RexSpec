@@ -930,6 +930,12 @@ class _VLLMOnlineHiddenStateSource(_HiddenStateSource):
                 f"got {tuple(hidden_states.shape)}. Start vLLM with scripts/launch_vllm.py "
                 "and matching --target-layer-ids / --include-last-layer settings."
             )
+        if hidden_states.shape[0] != token_ids.shape[0]:
+            raise ValueError(
+                f"vLLM returned {hidden_states.shape[0]} hidden-state tokens for "
+                f"{token_ids.shape[0]} input tokens in sample {sample_idx}. "
+                "Prefix caching must be disabled for full-sequence hidden extraction."
+            )
 
         if self.on_generate == "cache" and hs_path != cached_path:
             shutil.move(str(hs_path), cached_path)

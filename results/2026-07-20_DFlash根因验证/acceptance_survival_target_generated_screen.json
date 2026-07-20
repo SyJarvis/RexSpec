@@ -1,0 +1,217 @@
+{
+  "original": {
+    "trace": "outputs/benchmark/dflash_corrected_original_subset_gamma4_step1000_gsm8k_128/traces.jsonl",
+    "num_steps": 25719,
+    "avg_acceptance_length": 0.5751001205334577,
+    "positions": [
+      {
+        "position": 1,
+        "survivors": 9811,
+        "survival_probability": 0.381468952914188,
+        "conditional_match_probability": 0.381468952914188
+      },
+      {
+        "position": 2,
+        "survivors": 3486,
+        "survival_probability": 0.13554181733348886,
+        "conditional_match_probability": 0.3553154622362654
+      },
+      {
+        "position": 3,
+        "survivors": 1220,
+        "survival_probability": 0.04743574789066449,
+        "conditional_match_probability": 0.3499713138267355
+      },
+      {
+        "position": 4,
+        "survivors": 227,
+        "survival_probability": 0.008826159648508884,
+        "conditional_match_probability": 0.1860655737704918
+      },
+      {
+        "position": 5,
+        "survivors": 43,
+        "survival_probability": 0.0016719157043430927,
+        "conditional_match_probability": 0.1894273127753304
+      },
+      {
+        "position": 6,
+        "survivors": 4,
+        "survival_probability": 0.00015552704226447374,
+        "conditional_match_probability": 0.09302325581395349
+      },
+      {
+        "position": 7,
+        "survivors": 0,
+        "survival_probability": 0.0,
+        "conditional_match_probability": 0.0
+      },
+      {
+        "position": 8,
+        "survivors": 0,
+        "survival_probability": 0.0,
+        "conditional_match_probability": 0.0
+      },
+      {
+        "position": 9,
+        "survivors": 0,
+        "survival_probability": 0.0,
+        "conditional_match_probability": 0.0
+      },
+      {
+        "position": 10,
+        "survivors": 0,
+        "survival_probability": 0.0,
+        "conditional_match_probability": 0.0
+      },
+      {
+        "position": 11,
+        "survivors": 0,
+        "survival_probability": 0.0,
+        "conditional_match_probability": 0.0
+      },
+      {
+        "position": 12,
+        "survivors": 0,
+        "survival_probability": 0.0,
+        "conditional_match_probability": 0.0
+      },
+      {
+        "position": 13,
+        "survivors": 0,
+        "survival_probability": 0.0,
+        "conditional_match_probability": 0.0
+      },
+      {
+        "position": 14,
+        "survivors": 0,
+        "survival_probability": 0.0,
+        "conditional_match_probability": 0.0
+      },
+      {
+        "position": 15,
+        "survivors": 0,
+        "survival_probability": 0.0,
+        "conditional_match_probability": 0.0
+      }
+    ],
+    "histogram": {
+      "0": 15908,
+      "1": 6325,
+      "2": 2266,
+      "3": 993,
+      "4": 184,
+      "5": 39,
+      "6": 4
+    }
+  },
+  "target_generated": {
+    "trace": "outputs/benchmark/dflash_corrected_target_generated_gamma4_step1000_gsm8k_128/traces.jsonl",
+    "num_steps": 19486,
+    "avg_acceptance_length": 1.0789284614595094,
+    "positions": [
+      {
+        "position": 1,
+        "survivors": 11035,
+        "survival_probability": 0.5663040131376372,
+        "conditional_match_probability": 0.5663040131376372
+      },
+      {
+        "position": 2,
+        "survivors": 5795,
+        "survival_probability": 0.2973930001026378,
+        "conditional_match_probability": 0.5251472587222474
+      },
+      {
+        "position": 3,
+        "survivors": 2721,
+        "survival_probability": 0.13963871497485375,
+        "conditional_match_probability": 0.4695427092320966
+      },
+      {
+        "position": 4,
+        "survivors": 941,
+        "survival_probability": 0.0482910807759417,
+        "conditional_match_probability": 0.3458287394340316
+      },
+      {
+        "position": 5,
+        "survivors": 326,
+        "survival_probability": 0.016729959971261418,
+        "conditional_match_probability": 0.34643995749202977
+      },
+      {
+        "position": 6,
+        "survivors": 121,
+        "survival_probability": 0.006209586369701324,
+        "conditional_match_probability": 0.37116564417177916
+      },
+      {
+        "position": 7,
+        "survivors": 62,
+        "survival_probability": 0.0031817715282767113,
+        "conditional_match_probability": 0.512396694214876
+      },
+      {
+        "position": 8,
+        "survivors": 19,
+        "survival_probability": 0.00097505901672996,
+        "conditional_match_probability": 0.3064516129032258
+      },
+      {
+        "position": 9,
+        "survivors": 4,
+        "survival_probability": 0.00020527558246946525,
+        "conditional_match_probability": 0.21052631578947367
+      },
+      {
+        "position": 10,
+        "survivors": 0,
+        "survival_probability": 0.0,
+        "conditional_match_probability": 0.0
+      },
+      {
+        "position": 11,
+        "survivors": 0,
+        "survival_probability": 0.0,
+        "conditional_match_probability": 0.0
+      },
+      {
+        "position": 12,
+        "survivors": 0,
+        "survival_probability": 0.0,
+        "conditional_match_probability": 0.0
+      },
+      {
+        "position": 13,
+        "survivors": 0,
+        "survival_probability": 0.0,
+        "conditional_match_probability": 0.0
+      },
+      {
+        "position": 14,
+        "survivors": 0,
+        "survival_probability": 0.0,
+        "conditional_match_probability": 0.0
+      },
+      {
+        "position": 15,
+        "survivors": 0,
+        "survival_probability": 0.0,
+        "conditional_match_probability": 0.0
+      }
+    ],
+    "histogram": {
+      "0": 8451,
+      "1": 5240,
+      "2": 3074,
+      "3": 1780,
+      "4": 615,
+      "5": 205,
+      "6": 59,
+      "7": 43,
+      "8": 15,
+      "9": 4
+    }
+  }
+}

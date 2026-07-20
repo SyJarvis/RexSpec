@@ -25,7 +25,7 @@ def main() -> None:
         config = config.text_config
     num_hidden_layers = int(config.num_hidden_layers)
 
-    target_layer_ids = _resolve_target_layer_ids(
+    target_layer_ids, vllm_layer_ids = _resolve_target_layer_ids(
         target_layer_ids=args.target_layer_ids,
         num_hidden_layers=num_hidden_layers,
         include_last_layer=args.include_last_layer,
@@ -35,7 +35,7 @@ def main() -> None:
         "method": "extract_hidden_states",
         "num_speculative_tokens": 1,
         "draft_model_config": {
-            "hf_config": {"eagle_aux_hidden_state_layer_ids": target_layer_ids},
+            "hf_config": {"eagle_aux_hidden_state_layer_ids": vllm_layer_ids},
         },
     }
     kv_transfer_config = {
@@ -58,10 +58,16 @@ def main() -> None:
     ]
     if "--no-enable-chunked-prefill" not in cmd:
         cmd.append("--no-enable-chunked-prefill")
+    if (
+        "--enable-prefix-caching" not in cmd
+        and "--no-enable-prefix-caching" not in cmd
+    ):
+        cmd.append("--no-enable-prefix-caching")
 
     print("Running command:")
     print(" ".join(cmd))
-    print(f"RexSpec target_layer_ids_for_vllm={target_layer_ids}")
+    print(f"RexSpec dflash_target_layer_ids={target_layer_ids}")
+    print(f"RexSpec target_layer_ids_for_vllm={vllm_layer_ids}")
 
     if not args.dry_run:
         os.execvp(cmd[0], cmd)  # noqa: S606
@@ -106,7 +112,7 @@ def _resolve_target_layer_ids(
     target_layer_ids: list[int] | None,
     num_hidden_layers: int,
     include_last_layer: bool,
-) -> list[int]:
+) -> tuple[list[int], list[int]]:
     if target_layer_ids is None:
         target_layer_ids = [2, num_hidden_layers // 2, num_hidden_layers - 3]
         warnings.warn(
@@ -117,13 +123,15 @@ def _resolve_target_layer_ids(
     else:
         target_layer_ids = list(target_layer_ids)
 
-    if include_last_layer and num_hidden_layers not in target_layer_ids:
-        target_layer_ids.append(num_hidden_layers)
-    if not include_last_layer and num_hidden_layers in target_layer_ids:
+    if any(layer_id < 0 or layer_id >= num_hidden_layers for layer_id in target_layer_ids):
         raise ValueError(
-            f"--no-include-last-layer was set, but target_layer_ids already contains final layer {num_hidden_layers}."
+            "DFlash target layer ids must be in "
+            f"[0, {num_hidden_layers - 1}], got {target_layer_ids}."
         )
-    return target_layer_ids
+    vllm_layer_ids = [layer_id + 1 for layer_id in target_layer_ids]
+    if include_last_layer:
+        vllm_layer_ids.append(num_hidden_layers)
+    return target_layer_ids, vllm_layer_ids
 
 
 if __name__ == "__main__":

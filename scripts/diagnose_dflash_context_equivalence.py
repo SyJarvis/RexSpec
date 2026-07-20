@@ -162,6 +162,51 @@ def draft_logits_cache_prefix(
     return target.lm_head(hidden[:, -block_size + 1 :, :])
 
 
+@torch.no_grad()
+def draft_logits_cache_with_anchor(
+    *,
+    draft,
+    target,
+    full_target_hidden: torch.Tensor,
+    block_ids: torch.Tensor,
+    anchor: int,
+    block_size: int,
+) -> torch.Tensor:
+    cache = DynamicCache()
+    noise_embedding = embed_tokens(target, block_ids)
+
+    prefix_hidden = full_target_hidden[:, :anchor, :]
+    pos_prefix = torch.arange(anchor, dtype=torch.long, device=block_ids.device)
+    pos_draft = torch.arange(anchor, anchor + block_size, dtype=torch.long, device=block_ids.device)
+    prefill_position_ids = torch.cat([pos_prefix, pos_draft]).unsqueeze(0)
+    draft(
+        target_hidden=prefix_hidden,
+        noise_embedding=noise_embedding,
+        position_ids=prefill_position_ids,
+        past_key_values=cache,
+        use_cache=True,
+        is_causal=False,
+    )
+    cache.crop(anchor)
+
+    anchor_hidden = full_target_hidden[:, anchor : anchor + 1, :]
+    current_position_ids = torch.cat(
+        [
+            torch.arange(anchor, anchor + 1, dtype=torch.long, device=block_ids.device),
+            pos_draft,
+        ],
+    ).unsqueeze(0)
+    hidden = draft(
+        target_hidden=anchor_hidden,
+        noise_embedding=noise_embedding,
+        position_ids=current_position_ids,
+        past_key_values=cache,
+        use_cache=True,
+        is_causal=False,
+    )
+    return target.lm_head(hidden[:, -block_size + 1 :, :])
+
+
 def compare(left: torch.Tensor, right: torch.Tensor) -> Comparison:
     left_f = left.float()
     right_f = right.float()
@@ -236,6 +281,14 @@ def main() -> None:
         anchor=anchor,
         block_size=block_size,
     )
+    cache_with_anchor_logits = draft_logits_cache_with_anchor(
+        draft=draft,
+        target=target,
+        full_target_hidden=full_target_hidden,
+        block_ids=block_ids,
+        anchor=anchor,
+        block_size=block_size,
+    )
 
     result = {
         "prompt_len": input_ids.shape[1],
@@ -248,6 +301,7 @@ def main() -> None:
             "full_ctx_vs_no_anchor": asdict(compare(full_ctx_logits, no_anchor_logits)),
             "no_anchor_vs_cache_prefix": asdict(compare(no_anchor_logits, cache_prefix_logits)),
             "full_ctx_vs_cache_prefix": asdict(compare(full_ctx_logits, cache_prefix_logits)),
+            "full_ctx_vs_cache_with_anchor": asdict(compare(full_ctx_logits, cache_with_anchor_logits)),
         },
     }
     print(json.dumps(result, indent=2, ensure_ascii=False))

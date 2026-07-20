@@ -8,6 +8,91 @@
 - EAGLE 官方仓库：<https://github.com/SafeAILab/EAGLE>
 - DFlash 官方仓库：`lib/dflash`
 
+## 当前推荐流程（2026-07-20）
+
+根因验证完成后，Qwen3-8B DFlash Base 的推荐流程更新为：
+
+```text
+OpenPerfectBlend 原始对话
+  -> prepare_data.py：套 chat template 并 tokenize
+  -> generate_target_continuations.py：保留 prompt，由 Qwen3-8B greedy
+     重新生成 assistant continuation
+  -> 启动修复后的 vLLM hidden-extraction server
+  -> train.py --training-mode online-vllm：训练时逐 batch 在线抽取
+     target hidden states
+  -> 只训练 DFlash Base draft model
+```
+
+需要严格区分两类“在线”：
+
+- continuation generation：训练前离线执行一次，结果持久化并在三个 epoch 中复用；
+- target signal extraction：训练时在线执行，每个 batch 实时获取 hidden states。
+
+### 原始数据与 target-generated 数据的区别
+
+`prepare_data.py` 只负责格式化和分词。它生成的：
+
+```text
+input_ids = prompt tokens + 数据集原始 assistant tokens
+```
+
+Qwen3-8B 对该序列抽取 hidden states 时采用 teacher forcing。hidden states 虽然来自
+Qwen3-8B，但 assistant token 轨迹仍来自原始数据集，并不是 Qwen3-8B 自己的回答。
+
+`generate_target_continuations.py` 读取上述 Arrow 后：
+
+1. 根据 `prompt_len` 保留 prompt token；
+2. 丢弃原始 assistant continuation；
+3. 使用 Qwen3-8B greedy generation 生成新 continuation；
+4. 保持原 `prompt_len`，写入新的 Arrow。
+
+因此 target-generated 数据是：
+
+```text
+input_ids = 原 prompt tokens + Qwen3-8B 自生成 assistant tokens
+```
+
+这样训练上下文更接近 target model 自己在推理时访问的轨迹。2048 条 matched-prompts
+消融中，target-generated continuation 将 GSM8K Average Accept Length 从
+`0.5751` 提升到 `1.0789`，因此完整重训采用这一数据 recipe。
+
+### 当前在线训练入口
+
+生成完成后，`train.py` 本身不需要为 target-generated 数据修改。相对于修复后的
+原始在线训练命令，只需将：
+
+```text
+--tokenized
+```
+
+改为：
+
+```text
+cache/train/dflash/qwen3_8b_target_generated_full/tokenized.arrow
+```
+
+并使用新的 `--output-dir`、`--hidden-states-dir` 和 WandB run name，避免覆盖旧实验。
+其余关键合同保持不变：
+
+```text
+--dflash-variant dflash_base
+--training-mode online-vllm
+--target-layer-ids 1,9,17,25,33
+--include-verifier-last-layer
+--dflash-decay-gamma 4
+```
+
+hidden-extraction server 必须使用修复后的实现：
+
+- prefix caching 关闭；
+- chunked prefill 关闭；
+- DFlash layer IDs 到 vLLM auxiliary IDs 的 `+1` 映射正确；
+- verifier 使用 post-final-RMSNorm hidden states；
+- 返回 hidden token 数必须与输入 token 数相同。
+
+本节是当前推荐的完整重训路径。下文的 `prepare -> offline extract -> train` 三阶段说明
+保留为历史实现和离线 cache 备选路径，不代表当前完整训练使用离线 hidden cache。
+
 ## 1. 目标
 
 当前目标不是实现 EAGLE3，也不是替换 DFlash 架构，而是训练一个适配 Qwen3-8B target model 的 DFlash draft model。
