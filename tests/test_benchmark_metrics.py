@@ -28,6 +28,7 @@ class BenchmarkMetricsTest(unittest.TestCase):
             prompt_tokens=4,
             output_tokens=10,
             total_tokens=14,
+            backend_metrics={"target_forward_count": 3},
         )
         speculative.trace = EvalTrace(
             prompt_id="p0",
@@ -52,6 +53,8 @@ class BenchmarkMetricsTest(unittest.TestCase):
         self.assertEqual(speculative_metrics.acceptance_rate, 0.75)
         self.assertEqual(speculative_metrics.avg_acceptance_length, 3.0)
         self.assertEqual(speculative_metrics.avg_advance_length, 4.0)
+        self.assertEqual(speculative_metrics.target_forward_count, 3)
+        self.assertEqual(speculative_metrics.target_forwards_per_output_token, 0.3)
         self.assertEqual(comparison["comparison"]["speedup_vs_baseline"], 2.0)
 
 

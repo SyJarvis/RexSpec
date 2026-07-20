@@ -1,0 +1,40 @@
+project:
+  name: qwen3_8b_dflash_base_transformers
+  output_dir: outputs/eval/qwen3_8b_dflash_base_transformers
+  seed: 42
+
+backend:
+  type: transformers
+  target_model: /home/runke.zhong/research/models/Qwen3-8B
+  draft_model: /home/runke.zhong/research/models/Qwen3-8B-DFlash-b16
+  device: cuda
+  dtype: bfloat16
+  attn_implementation: sdpa
+  tokenizer_kwargs:
+    chat_template_kwargs:
+      enable_thinking: false
+  data:
+    collect_artifacts: true
+
+method:
+  name: dflash_base
+  family: external_drafter
+  candidate_type: block
+  draft_checkpoint: /home/runke.zhong/research/models/Qwen3-8B-DFlash-b16
+  requires_target_hidden_states: true
+  config:
+    block_size: 16
+    target_layer_ids: [1, 9, 17, 25, 33]
+
+benchmark:
+  name: gsm8k
+  max_samples: 16
+
+generation:
+  max_tokens: 1024
+  temperature: 0.0
+  top_p: 1.0
+
+metrics:
+  collect_trace: true
+  score_quality: false
