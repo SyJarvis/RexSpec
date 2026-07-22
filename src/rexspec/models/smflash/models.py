@@ -62,68 +62,17 @@ from transformers.models.qwen3.modeling_qwen3 import (
     rotate_half,
 )
 
-
-# ---------------------------------------------------------------------------
-# Model utilities
-# ---------------------------------------------------------------------------
-
-
-def build_target_layer_ids(num_target_layers: int, num_draft_layers: int) -> list[int]:
-    """
-    Build default target layer ids for anchor hidden states.
-
-    This mirrors the original DFlash helper: choose several target layers across
-    the target model depth, skipping very early and very late layers.
-    """
-    if num_draft_layers == 1:
-        return [num_target_layers // 2]
-
-    start = 1
-    end = num_target_layers - 3
-    span = end - start
-    return [
-        int(round(start + (i * span) / (num_draft_layers - 1)))
-        for i in range(num_draft_layers)
-    ]
-
-
-def extract_context_feature(
-    hidden_states: list[torch.Tensor],
-    layer_ids: Optional[list[int]],
-) -> torch.Tensor:
-    """
-    Extract and concatenate target model hidden states from selected layers.
-
-    HF returns hidden_states with an embedding offset, so layer k is usually
-    hidden_states[k + 1].
-    """
-    if layer_ids is None:
-        raise ValueError("layer_ids must not be None")
-
-    offset = 1
-    selected_states = [hidden_states[layer_id + offset] for layer_id in layer_ids]
-    return torch.cat(selected_states, dim=-1)
-
-
-def sample(logits: torch.Tensor, temperature: float = 0.0) -> torch.Tensor:
-    """
-    Greedy sample when temperature == 0; multinomial sample otherwise.
-
-    logits: [B, T, V]
-    return: [B, T]
-    """
-    if temperature < 1e-5:
-        return torch.argmax(logits, dim=-1)
-
-    bsz, seq_len, vocab_size = logits.shape
-    logits = logits.view(-1, vocab_size) / temperature
-    probs = torch.softmax(logits, dim=-1)
-    return torch.multinomial(probs, num_samples=1).view(bsz, seq_len)
-
+from rexspec.models.dflash.base import (
+    build_target_layer_ids,
+    extract_context_feature,
+    sample,
+)
+from rexspec.models.dflash.qwen3.loss import dflash_block_kl
 
 def _cuda_time() -> float:
     """CUDA-synchronized wall clock timing for profiling."""
-    torch.cuda.synchronize()
+    if torch.cuda.is_available():
+        torch.cuda.synchronize()
     return time.perf_counter()
 
 
@@ -576,10 +525,19 @@ class FastFlashDraftModel(Qwen3PreTrainedModel):
         if noise_embedding is None:
             raise ValueError("noise_embedding is required")
         if past_key_values is None:
-            raise ValueError(
-                "past_key_values (draft KV cache) is required; context K/V must be "
-                "precomputed into it via precompute_context_kv() before forward()."
+            if target_hidden is None:
+                raise ValueError(
+                    "target_hidden is required when the draft cache is not precomputed."
+                )
+            past_key_values = DynamicCache()
+            context_length = target_hidden.shape[1]
+            context_position_ids = position_ids[:, :context_length]
+            self.precompute_context_kv(
+                context_hidden=target_hidden,
+                ctx_position_ids=context_position_ids,
+                past_key_values=past_key_values,
             )
+            position_ids = position_ids[:, -noise_embedding.shape[1] :]
 
         bsz, seq_len = noise_embedding.shape[:2]
         device = noise_embedding.device
@@ -793,10 +751,6 @@ class FastFlashDraftModel(Qwen3PreTrainedModel):
         )
 
 
-# Backward-compatible alias if your old code imports DFlashDraftModel.
-DFlashDraftModel = FastFlashDraftModel
-
-
 # ---------------------------------------------------------------------------
 # Generation with iterative refinement
 # ---------------------------------------------------------------------------
@@ -811,7 +765,7 @@ def dflash_generate(
     stop_token_ids: Optional[list[int]],
     temperature: float,
     block_size: Optional[int] = None,
-    mask_token_id: Optional[int] = None,
+    mask_token_id: Optional[int] = 151669,
     refine_steps: int = 2,
     confidence_threshold: float = 0.8,
     keep_high_confidence: bool = True,
@@ -957,7 +911,7 @@ def dflash_generate(
 
         start += acceptance_length + 1
         past_key_values_target.crop(start)
-        acceptance_lengths.append(acceptance_length + 1)
+        acceptance_lengths.append(int(acceptance_length))
 
         if block_size > 1:
             # Append THIS round's accepted tokens' context K/V into the draft
@@ -997,6 +951,8 @@ def dflash_generate(
 
     num_output_tokens = output_ids.shape[1] - num_input_tokens
     total_decode_time = _cuda_time() - decode_start
+    num_steps = len(acceptance_lengths)
+    accepted_draft_tokens = sum(acceptance_lengths)
     return SimpleNamespace(
         output_ids=output_ids,
         num_input_tokens=num_input_tokens,
@@ -1005,7 +961,12 @@ def dflash_generate(
         time_per_output_token=total_decode_time / max(num_output_tokens, 1),
         acceptance_lengths=acceptance_lengths,
         draft_refine_times=draft_refine_times,
-        avg_acceptance_length=sum(acceptance_lengths) / max(len(acceptance_lengths), 1),
+        accepted_draft_tokens=accepted_draft_tokens,
+        proposed_draft_tokens=num_steps * max(block_size - 1, 0),
+        avg_acceptance_length=(
+            1.0 + accepted_draft_tokens / num_steps if num_steps else 0.0
+        ),
+        target_forward_count=1 + num_steps,
         avg_draft_refine_time=sum(draft_refine_times) / max(len(draft_refine_times), 1) if draft_refine_times else None,
     )
 
@@ -1060,10 +1021,13 @@ def make_compressed_dflash_config(
         target_layer_ids = build_target_layer_ids(target_num_layers, draft_num_layers)
 
     draft_config.num_target_layers = target_num_layers
+    draft_config.architectures = ["FastFlashDraftModel"]
     draft_config.dflash_config = {
+        "variant": "smflash",
         "target_hidden_size": target_hidden_size,
         "target_layer_ids": target_layer_ids,
         "mask_token_id": mask_token_id,
+        "block_size": block_size,
         "max_refine_steps": max_refine_steps,
     }
 
