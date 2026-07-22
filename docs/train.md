@@ -3,6 +3,7 @@
 ## 安装
 
 ```bash
+export HF_ENDPOINT=https://hf-mirror.com
 pip install -r requirements.txt
 pip install -e .
 ```
