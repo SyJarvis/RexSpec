@@ -4,17 +4,18 @@ __all__ = [
     "DFlashGenerationResult",
     "DFlashGenerationStats",
     "DFlashLossResult",
-    "Qwen3DFlashDraftModel",
+    "DFlashDraftModel",
+    "dflash_block_kl",
     "dflash_cross_entropy",
     "dflash_generate",
 ]
 
 
 def __getattr__(name: str):
-    if name == "Qwen3DFlashDraftModel":
-        from .model import Qwen3DFlashDraftModel
+    if name == "DFlashDraftModel":
+        from .model import DFlashDraftModel
 
-        return Qwen3DFlashDraftModel
+        return DFlashDraftModel
     if name in {"DFlashGenerationResult", "DFlashGenerationStats", "dflash_generate"}:
         from .generation import DFlashGenerationResult, DFlashGenerationStats, dflash_generate
 
@@ -23,11 +24,12 @@ def __getattr__(name: str):
             "DFlashGenerationStats": DFlashGenerationStats,
             "dflash_generate": dflash_generate,
         }[name]
-    if name in {"DFlashLossResult", "dflash_cross_entropy"}:
-        from .loss import DFlashLossResult, dflash_cross_entropy
+    if name in {"DFlashLossResult", "dflash_block_kl", "dflash_cross_entropy"}:
+        from .loss import DFlashLossResult, dflash_block_kl, dflash_cross_entropy
 
         return {
             "DFlashLossResult": DFlashLossResult,
+            "dflash_block_kl": dflash_block_kl,
             "dflash_cross_entropy": dflash_cross_entropy,
         }[name]
     raise AttributeError(name)

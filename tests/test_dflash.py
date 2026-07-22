@@ -6,7 +6,7 @@ import argparse
 import torch
 
 
-from rexspec.models.dflash.qwen3 import Qwen3DFlashDraftModel
+from rexspec.models.dflash.qwen3 import DFlashDraftModel
 
 
 def parse_args() -> argparse.Namespace:
@@ -36,7 +36,7 @@ def main() -> None:
     dtype = torch_dtype(args.dtype)
 
     print(f"Loading draft model: {args.draft_model}")
-    draft = Qwen3DFlashDraftModel.from_pretrained(
+    draft = DFlashDraftModel.from_pretrained(
         args.draft_model,
         dtype=dtype,
     ).to(args.device).eval()

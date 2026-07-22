@@ -10,26 +10,45 @@ from .base import (
     resolve_target_layer_ids,
     sample_tokens,
 )
-from .config import DFlashConfig, DFlashTrainingConfig
+from .config import (
+    DFLASH_BLOCK_SIZE,
+    DFLASH_CONTRACT,
+    DFLASH_MASK_TOKEN_ID,
+    DFLASH_NUM_DRAFT_LAYERS,
+    DFLASH_TARGET_LAYER_IDS,
+    DFLASH_VARIANT,
+    DFlashConfig,
+    DFlashContract,
+    DFlashTrainingConfig,
+    apply_dflash_config,
+)
 
 __all__ = [
     "DFlashConfig",
+    "DFlashContract",
+    "DFlashDraftModel",
     "DFlashDraftInputs",
     "DFlashDraftModelBase",
     "DFlashDraftOutput",
     "DFlashTrainingConfig",
+    "DFLASH_BLOCK_SIZE",
+    "DFLASH_CONTRACT",
+    "DFLASH_MASK_TOKEN_ID",
+    "DFLASH_NUM_DRAFT_LAYERS",
+    "DFLASH_TARGET_LAYER_IDS",
+    "DFLASH_VARIANT",
+    "apply_dflash_config",
     "build_masked_block",
     "build_target_layer_ids",
     "extract_context_feature",
     "resolve_target_layer_ids",
     "sample_tokens",
-    "Qwen3DFlashDraftModel"
 ]
 
 
 def __getattr__(name: str):
-    if name == "Qwen3DFlashDraftModel":
-        from .qwen3.model import Qwen3DFlashDraftModel
+    if name == "DFlashDraftModel":
+        from .qwen3.model import DFlashDraftModel
 
-        return Qwen3DFlashDraftModel
+        return DFlashDraftModel
     raise AttributeError(name)

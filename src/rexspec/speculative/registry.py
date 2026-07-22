@@ -20,15 +20,8 @@ def _build_dflash_runner() -> SpeculativeRunner:
     return DFlashRunner()
 
 
-def _build_dflash_base_runner() -> SpeculativeRunner:
-    from rexspec.reference.dflash_base.inference import DFlashBaseRunner
-
-    return DFlashBaseRunner()
-
-
 _RUNNERS: dict[str, Callable[[], SpeculativeRunner]] = {
     "dflash": _build_dflash_runner,
-    "dflash_base": _build_dflash_base_runner,
 }
 
 

@@ -280,39 +280,5 @@ class BenchmarkModuleTest(unittest.TestCase):
         self.assertEqual(config.method.config["block_size"], 16)
         self.assertEqual(config.benchmark.cache_dir, "/tmp/cache")
 
-    def test_build_transformers_dflash_base_config(self) -> None:
-        args = SimpleNamespace(
-            model="Qwen/Qwen3-8B",
-            spec_algo="dflash_base",
-            spec_model="/models/Qwen3-8B-DFlash-b16",
-            model_hub=None,
-            output_dir="outputs/test_base",
-            backend="transformers",
-            dataset="gsm8k",
-            num_prompts=4,
-            cache_dir=None,
-            max_new_tokens=32,
-            temperature=0.0,
-            top_p=1.0,
-            seed=123,
-            device="cpu",
-            dtype="float32",
-            attention_backend="sdpa",
-            enable_thinking=False,
-            draft_tokens=16,
-        )
-
-        with mock.patch.object(
-            benchmark,
-            "resolve_model_path",
-            side_effect=lambda value, model_hub=None: value,
-        ):
-            config = benchmark._build_transformers_eval_config(args)
-
-        self.assertEqual(config.method.name, "dflash_base")
-        self.assertEqual(config.backend.draft_model, "/models/Qwen3-8B-DFlash-b16")
-        self.assertEqual(config.method.config["block_size"], 16)
-
-
 if __name__ == "__main__":
     unittest.main()

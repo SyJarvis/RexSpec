@@ -22,9 +22,10 @@ from transformers.cache_utils import Cache
 
 
 from ..base import DFlashDraftInputs, DFlashDraftOutput, build_target_layer_ids
+from ..config import DFLASH_CONTRACT
 
 
-class Qwen3DFlashDraftModel(Qwen3PreTrainedModel):
+class DFlashDraftModel(Qwen3PreTrainedModel):
     """DFlash draft model for Qwen3 target models.
 
     The shared DFlash algorithm contract lives in `rexspec.models.dflash.base`.
@@ -33,16 +34,17 @@ class Qwen3DFlashDraftModel(Qwen3PreTrainedModel):
     """
 
     config_class = Qwen3Config
-    _no_split_modules = ["Qwen3DFlashDecoderLayer"]
+    _no_split_modules = ["DFlashDecoderLayer"]
 
     target_architecture = "qwen3"
 
     def __init__(self, config) -> None:
+        DFLASH_CONTRACT.validate_model_config(config)
         super().__init__(config)
         self.config = config
         # 主干网络  RMSNorm、DFlashAttention、residual、MLP、residual
         self.layers = nn.ModuleList(
-            [Qwen3DFlashDecoderLayer(config, layer_idx) for layer_idx in range(config.num_hidden_layers)]
+            [DFlashDecoderLayer(config, layer_idx) for layer_idx in range(config.num_hidden_layers)]
         )
         self.target_layer_ids = self.config.dflash_config.get("target_layer_ids", build_target_layer_ids(config.num_target_layers, config.num_hidden_layers))
         self.norm = Qwen3RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
@@ -96,6 +98,13 @@ class Qwen3DFlashDraftModel(Qwen3PreTrainedModel):
         )
         return DFlashDraftOutput(hidden_states=hidden_states)
 
+    @torch.inference_mode()
+    def spec_generate(self, **kwargs):
+        from .generation import dflash_generate
+
+        self.eval()
+        return dflash_generate(self, **kwargs)
+
 def apply_rotary_pos_emb(q, k, cos, sin, position_ids=None, unsqueeze_dim=1):
     """
     Qwen3的旋转位置编码
@@ -119,7 +128,7 @@ def apply_rotary_pos_emb(q, k, cos, sin, position_ids=None, unsqueeze_dim=1):
     k_embed = (k * cos) + (rotate_half(k) * sin)
     return q_embed, k_embed
 
-class Qwen3DFlashAttention(nn.Module):
+class DFlashAttention(nn.Module):
     """
     GQA 分组查询注意力
     QK-Norm QK进行RMSNorm归一化，防止训练后续梯度爆炸
@@ -203,14 +212,14 @@ class Qwen3DFlashAttention(nn.Module):
         attn_output = self.o_proj(attn_output)
         return attn_output, attn_weights
 
-class Qwen3DFlashDecoderLayer(GradientCheckpointingLayer):
+class DFlashDecoderLayer(GradientCheckpointingLayer):
     """
 
     """
     def __init__(self, config: Qwen3Config, layer_idx: int):
         super().__init__()
         self.hidden_size = config.hidden_size
-        self.self_attn = Qwen3DFlashAttention(config=config, layer_idx=layer_idx)
+        self.self_attn = DFlashAttention(config=config, layer_idx=layer_idx)
         self.mlp = Qwen3MLP(config)
         self.input_layernorm = Qwen3RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.post_attention_layernorm = Qwen3RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
@@ -255,21 +264,9 @@ class Qwen3DFlashDecoderLayer(GradientCheckpointingLayer):
 
 
 
-__all__ = ["Qwen3DFlashDraftModel"]
-
-
-if __name__ == "__main__":
-
-    config = Qwen3Config.from_pretrained("Qwen/Qwen3-8B-DFlash-b16")
-    # model = Qwen3DFlashDraftModel(config)
-    # print(model)
-    draft = Qwen3DFlashDraftModel.from_pretrained("Qwen/Qwen3-8B-DFlash-b16")
-    print(draft)
-    noise_embedding = torch.randn(1, 16, 4096)
-    target_hidden = torch.randn(1, 64, 5 * 4096)
-    position_ids = torch.randn(1, 16)
-    hidden = draft(
-        noise_embedding=noise_embedding,
-        target_hidden=target_hidden,
-        position_ids=position_ids
-    )
+__all__ = [
+    "DFlashAttention",
+    "DFlashDecoderLayer",
+    "DFlashDraftModel",
+    "apply_rotary_pos_emb",
+]

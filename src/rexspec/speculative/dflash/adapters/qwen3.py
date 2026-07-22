@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from rexspec.backends.base import SpeculativeGenerationRequest
-from rexspec.models.dflash.qwen3 import Qwen3DFlashDraftModel, dflash_generate
+from rexspec.models.dflash.qwen3 import DFlashDraftModel, dflash_generate
 from rexspec.speculative.base import SpecGeneration
 
 from .base import DFlashModelAdapter
@@ -17,7 +17,7 @@ class Qwen3DFlashAdapter(DFlashModelAdapter):
     def load_draft(self) -> None:
         draft_path = self._require_draft_path()
         self.draft = (
-            Qwen3DFlashDraftModel.from_pretrained(draft_path, **self.context.model_kwargs)
+            DFlashDraftModel.from_pretrained(draft_path, **self.context.model_kwargs)
             .to(self.context.device)
             .eval()
         )

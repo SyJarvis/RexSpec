@@ -1,8 +1,8 @@
 """GPU parity gate for the local official DFlash checkpoint.
 
 Run explicitly with:
-REXSPEC_RUN_DFLASH_BASE_PARITY=1 PYTHONPATH=src \
-  python -m pytest tests/test_dflash_base_parity.py -q
+REXSPEC_RUN_DFLASH_PARITY=1 PYTHONPATH=src \
+  python -m pytest tests/test_dflash_parity.py -q
 """
 
 from __future__ import annotations
@@ -15,9 +15,9 @@ from pathlib import Path
 import torch
 from transformers import AutoModel, AutoModelForCausalLM, AutoTokenizer
 
-from rexspec.reference.dflash_base.qwen3 import (
-    DFlashBaseDraftModel,
-    dflash_base_generate,
+from rexspec.models.dflash.qwen3 import (
+    DFlashDraftModel,
+    dflash_generate,
 )
 
 
@@ -29,11 +29,11 @@ OFFICIAL_SOURCE = Path(
 
 
 @unittest.skipUnless(
-    os.environ.get("REXSPEC_RUN_DFLASH_BASE_PARITY") == "1",
-    "Set REXSPEC_RUN_DFLASH_BASE_PARITY=1 to run the GPU parity gate.",
+    os.environ.get("REXSPEC_RUN_DFLASH_PARITY") == "1",
+    "Set REXSPEC_RUN_DFLASH_PARITY=1 to run the GPU parity gate.",
 )
-class DFlashBaseGpuParityTest(unittest.TestCase):
-    def test_official_and_base_generation_match(self) -> None:
+class DFlashGpuParityTest(unittest.TestCase):
+    def test_official_and_canonical_generation_match(self) -> None:
         if not torch.cuda.is_available():
             self.skipTest("CUDA is required.")
         for path in (TARGET_PATH, DRAFT_PATH, OFFICIAL_SOURCE):
@@ -87,16 +87,16 @@ class DFlashBaseGpuParityTest(unittest.TestCase):
 
         del official_draft
         torch.cuda.empty_cache()
-        base_draft = (
-            DFlashBaseDraftModel.from_pretrained(
+        canonical_draft = (
+            DFlashDraftModel.from_pretrained(
                 DRAFT_PATH,
                 dtype=torch.bfloat16,
             )
             .cuda()
             .eval()
         )
-        base = dflash_base_generate(
-            base_draft,
+        canonical = dflash_generate(
+            canonical_draft,
             target=target,
             input_ids=input_ids,
             max_new_tokens=32,
@@ -104,14 +104,14 @@ class DFlashBaseGpuParityTest(unittest.TestCase):
             temperature=0.0,
         )
 
-        self.assertTrue(torch.equal(base.output_ids, official_ids))
-        self.assertEqual(base.stats.advance_lengths, official_advance)
-        self.assertTrue(torch.equal(base.output_ids, target_only_ids))
+        self.assertTrue(torch.equal(canonical.output_ids, official_ids))
+        self.assertEqual(canonical.stats.advance_lengths, official_advance)
+        self.assertTrue(torch.equal(canonical.output_ids, target_only_ids))
 
 
 def _load_official_module():
     spec = importlib.util.spec_from_file_location(
-        "_rexspec_official_dflash_base",
+        "_rexspec_official_dflash",
         OFFICIAL_SOURCE,
     )
     if spec is None or spec.loader is None:

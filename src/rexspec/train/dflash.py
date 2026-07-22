@@ -27,6 +27,13 @@ except ModuleNotFoundError:  # pragma: no cover - allows CLI help without torch.
     torch = None
 
 from rexspec.models.dflash.base import build_target_layer_ids
+from rexspec.models.dflash.config import (
+    DFLASH_CONTRACT,
+    DFLASH_MASK_TOKEN_ID,
+    DFLASH_NUM_DRAFT_LAYERS,
+    DFLASH_TARGET_LAYER_IDS,
+    DFLASH_VARIANT,
+)
 
 
 DEFAULT_TARGET_MODEL = "Qwen/Qwen3-8B"
@@ -35,7 +42,6 @@ DEFAULT_TARGET_MODEL = "Qwen/Qwen3-8B"
 @dataclass(slots=True)
 class TrainDFlashArgs:
     cache_dir: str
-    dflash_variant: str = "dflash"
     target_model: str = DEFAULT_TARGET_MODEL
     output_dir: str = "outputs/train/dflash_qwen3_8b_open_perfectblend"
     training_mode: str = "offline"
@@ -48,10 +54,10 @@ class TrainDFlashArgs:
     request_timeout: float = 120.0
     max_retries: int = 3
     prefetch_depth: int = 2
-    num_draft_layers: int = 6
+    num_draft_layers: int = DFLASH_NUM_DRAFT_LAYERS
     target_layer_ids: list[int] | None = None
     block_size: int = 16
-    mask_token_id: int = 151643
+    mask_token_id: int = DFLASH_MASK_TOKEN_ID
     batch_size: int = 1
     epochs: float | None = 5.0
     learning_rate: float = 3e-4
@@ -304,8 +310,6 @@ def train_dflash(args: TrainDFlashArgs) -> Path:
         raise ValueError("prefetch_depth must be >= 0.")
     if args.wandb_resume not in {"allow", "must", "never"}:
         raise ValueError("wandb_resume must be one of: allow, must, never.")
-    if args.dflash_variant not in {"dflash", "dflash_base"}:
-        raise ValueError("dflash_variant must be 'dflash' or 'dflash_base'.")
     if args.training_mode == "online-vllm" and not args.include_verifier_last_layer:
         raise ValueError(
             "DFlash KL training requires verifier last hidden states. "
@@ -339,6 +343,11 @@ def train_dflash(args: TrainDFlashArgs) -> Path:
         target_layer_ids = args.target_layer_ids
     elif cached_layer_ids is not None:
         target_layer_ids = cached_layer_ids
+    elif (
+        num_target_layers == 36
+        and args.num_draft_layers == DFLASH_NUM_DRAFT_LAYERS
+    ):
+        target_layer_ids = list(DFLASH_TARGET_LAYER_IDS)
     else:
         target_layer_ids = build_target_layer_ids(num_target_layers, args.num_draft_layers)
 
@@ -355,11 +364,13 @@ def train_dflash(args: TrainDFlashArgs) -> Path:
     if lm_head is None:
         lm_head = target.lm_head
 
-    draft_model_class = _resolve_draft_model_class(args.dflash_variant)
+    from rexspec.models.dflash.qwen3 import DFlashDraftModel
+
+    draft_model_class = DFlashDraftModel
     draft_config = _build_draft_config(target_config, args, target_layer_ids)
     draft = draft_model_class(draft_config).to(device=device, dtype=dtype)
     if args.resume_from:
-        _validate_resume_variant(args.resume_from, args.dflash_variant, AutoConfig)
+        _validate_resume_contract(args.resume_from, AutoConfig)
         resumed = draft_model_class.from_pretrained(
             args.resume_from, torch_dtype=dtype
         ).to(device=device, dtype=dtype)
@@ -651,7 +662,9 @@ def _train_sample(
         return None
 
     losses: list[float] = []
-    loss_fn = _resolve_block_loss(args.dflash_variant)
+    from rexspec.models.dflash.qwen3 import dflash_block_kl
+
+    loss_fn = dflash_block_kl
     for anchor in anchors:
         loss = loss_fn(
             id_tensor=id_tensor,
@@ -702,61 +715,6 @@ def _sample_anchor_positions(
     return random.choices(candidates, k=max_anchors)
 
 
-def _dflash_block_kl(
-    *,
-    id_tensor: Any,
-    target_hidden: Any,
-    verifier_last_hidden: Any,
-    anchor: int,
-    draft: Any,
-    embed: Any,
-    lm_head: Any,
-    args: TrainDFlashArgs,
-    device: Any,
-    torch_module: Any,
-) -> Any:
-    """Block-aligned DFlash KL loss for one anchor."""
-
-    ctx_len = anchor + 1
-    ctx_hidden = target_hidden[:ctx_len].unsqueeze(0)
-    draft_ids = torch_module.full((args.block_size,), args.mask_token_id, dtype=torch_module.long, device=device)
-    draft_ids[0] = id_tensor[anchor]
-
-    pos_ctx = torch_module.arange(ctx_len, dtype=torch_module.long, device=device)
-    pos_draft = torch_module.arange(anchor, anchor + args.block_size, dtype=torch_module.long, device=device)
-    position_ids = torch_module.cat([pos_ctx, pos_draft]).unsqueeze(0)
-
-    base_noise_embedding = embed(draft_ids).unsqueeze(0)
-    train_steps = min(args.rollout_steps, args.block_size - 1, id_tensor.shape[0] - anchor - 1)
-    if train_steps < 1:
-        return torch_module.tensor(0.0, device=device)
-
-    draft_hidden = draft(
-        target_hidden=ctx_hidden,
-        noise_embedding=base_noise_embedding,
-        position_ids=position_ids,
-        use_cache=False,
-    )
-    student_logits = lm_head(draft_hidden[:, 1 : train_steps + 1, :])
-    teacher_logits = lm_head(verifier_last_hidden[anchor : anchor + train_steps].unsqueeze(0))
-    elementwise_loss = _kl_divergence(student_logits, teacher_logits)
-    positions = torch_module.arange(1, train_steps + 1, device=device, dtype=elementwise_loss.dtype)
-    weights = torch_module.exp(-((positions - 1).clamp(min=0)) / args.dflash_decay_gamma)
-    return (elementwise_loss * weights.unsqueeze(0)).sum() / weights.sum().clamp_min(1e-8)
-
-
-def _kl_divergence(student_logits: Any, teacher_logits: Any) -> Any:
-    torch_module = _require_torch()
-    teacher_probs = torch_module.softmax(teacher_logits.float(), dim=-1)
-    student_log_probs = torch_module.log_softmax(student_logits.float(), dim=-1)
-    return torch_module.nn.functional.kl_div(
-        student_log_probs,
-        teacher_probs,
-        reduction="none",
-        log_target=False,
-    ).sum(dim=-1)
-
-
 def _build_warmup_decay_scheduler(optimizer: Any, args: TrainDFlashArgs, torch_module: Any) -> Any:
     def lr_lambda(step: int) -> float:
         if args.warmup_steps > 0 and step < args.warmup_steps:
@@ -800,54 +758,18 @@ def _build_draft_config(target_config: Any, args: TrainDFlashArgs, target_layer_
     cfg.num_target_layers = target_config.num_hidden_layers
     cfg.layer_types = ["full_attention"] * args.num_draft_layers
     cfg.dflash_config = {
-        "variant": args.dflash_variant,
+        "variant": DFLASH_VARIANT,
         "target_layer_ids": target_layer_ids,
         "block_size": args.block_size,
         "mask_token_id": args.mask_token_id,
     }
-    cfg.architectures = [
-        "DFlashBaseDraftModel"
-        if args.dflash_variant == "dflash_base"
-        else "Qwen3DFlashDraftModel"
-    ]
+    cfg.architectures = ["DFlashDraftModel"]
     return cfg
 
 
-def _resolve_draft_model_class(variant: str) -> Any:
-    if variant == "dflash_base":
-        from rexspec.reference.dflash_base.qwen3 import DFlashBaseDraftModel
-
-        return DFlashBaseDraftModel
-    from rexspec.models.dflash.qwen3 import Qwen3DFlashDraftModel
-
-    return Qwen3DFlashDraftModel
-
-
-def _resolve_block_loss(variant: str) -> Any:
-    if variant == "dflash_base":
-        from rexspec.reference.dflash_base.qwen3 import dflash_base_block_kl
-
-        return dflash_base_block_kl
-    return _dflash_block_kl
-
-
-def _validate_resume_variant(resume_from: str, variant: str, auto_config: Any) -> None:
+def _validate_resume_contract(resume_from: str, auto_config: Any) -> None:
     config = auto_config.from_pretrained(resume_from, trust_remote_code=True)
-    dflash_config = getattr(config, "dflash_config", {}) or {}
-    saved_variant = dflash_config.get("variant")
-    looks_like_base = (
-        int(getattr(config, "num_hidden_layers", -1)) == 5
-        and int(dflash_config.get("mask_token_id", -1)) == 151669
-    )
-    if variant == "dflash_base":
-        from rexspec.reference.dflash_base.config import DFLASH_BASE_CONTRACT
-
-        DFLASH_BASE_CONTRACT.validate_model_config(config)
-        return
-    if saved_variant == "dflash_base" or looks_like_base:
-        raise ValueError(
-            "Cannot resume a dflash_base checkpoint with dflash_variant='dflash'."
-        )
+    DFLASH_CONTRACT.validate_model_config(config)
 
 
 class _HiddenStateFetchError(RuntimeError):

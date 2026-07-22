@@ -9,10 +9,9 @@ import torch
 from transformers import AutoConfig
 from transformers.models.qwen3.configuration_qwen3 import Qwen3Config
 
-from rexspec.reference.dflash_base.config import DFLASH_BASE_CONTRACT
-from rexspec.reference.dflash_base.inference import DFlashBaseRunner
-from rexspec.reference.dflash_base.qwen3.generation import dflash_base_generate
-from rexspec.reference.dflash_base.qwen3.training import dflash_base_block_kl
+from rexspec.models.dflash import DFLASH_CONTRACT
+from rexspec.models.dflash.qwen3 import dflash_block_kl, dflash_generate
+from rexspec.speculative.dflash.runner import DFlashRunner
 from rexspec.speculative.registry import create_runner
 from rexspec.train.dflash import TrainDFlashArgs, _build_draft_config
 
@@ -97,21 +96,20 @@ class RecordingDraft:
         return noise_embedding
 
 
-class DFlashBaseTest(unittest.TestCase):
-    def test_registry_resolves_isolated_runner(self) -> None:
-        self.assertIsInstance(create_runner("dflash_base"), DFlashBaseRunner)
+class DFlashContractTest(unittest.TestCase):
+    def test_registry_resolves_canonical_runner(self) -> None:
+        self.assertIsInstance(create_runner("dflash"), DFlashRunner)
 
     def test_official_checkpoint_config_matches_contract(self) -> None:
         if not OFFICIAL_CHECKPOINT.exists():
             self.skipTest("Local official checkpoint is unavailable.")
         config = AutoConfig.from_pretrained(OFFICIAL_CHECKPOINT)
-        DFLASH_BASE_CONTRACT.validate_model_config(config)
+        DFLASH_CONTRACT.validate_model_config(config)
 
-    def test_training_config_has_separate_variant_metadata(self) -> None:
+    def test_training_config_has_canonical_metadata(self) -> None:
         target_config = Qwen3Config(num_hidden_layers=36)
         args = TrainDFlashArgs(
             cache_dir="unused",
-            dflash_variant="dflash_base",
             num_draft_layers=5,
             mask_token_id=151669,
             block_size=16,
@@ -122,18 +120,18 @@ class DFlashBaseTest(unittest.TestCase):
             [1, 9, 17, 25, 33],
         )
 
-        DFLASH_BASE_CONTRACT.validate_model_config(config)
-        self.assertEqual(config.architectures, ["DFlashBaseDraftModel"])
-        self.assertEqual(config.dflash_config["variant"], "dflash_base")
+        DFLASH_CONTRACT.validate_model_config(config)
+        self.assertEqual(config.architectures, ["DFlashDraftModel"])
+        self.assertEqual(config.dflash_config["variant"], "dflash")
 
     def test_generation_uses_one_full_block_verify(self) -> None:
         FakeCache.instances.clear()
         target = FakeTarget()
         with mock.patch(
-            "rexspec.reference.dflash_base.qwen3.generation.DynamicCache",
+            "rexspec.models.dflash.qwen3.generation.DynamicCache",
             FakeCache,
         ):
-            result = dflash_base_generate(
+            result = dflash_generate(
                 draft=FakeDraft(),
                 target=target,
                 input_ids=torch.tensor([[7]]),
@@ -162,7 +160,7 @@ class DFlashBaseTest(unittest.TestCase):
         verifier_hidden = torch.randn(6, 4)
         embedding = lambda token_ids: torch.zeros(*token_ids.shape, 4)
 
-        loss = dflash_base_block_kl(
+        loss = dflash_block_kl(
             id_tensor=id_tensor,
             target_hidden=target_hidden,
             verifier_last_hidden=verifier_hidden,
