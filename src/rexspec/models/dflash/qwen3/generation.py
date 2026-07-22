@@ -171,7 +171,7 @@ def dflash_generate(
             else 0.0
         ),
         avg_acceptance_length=(
-            accepted_draft_tokens / num_steps if num_steps else 0.0
+            1.0 + accepted_draft_tokens / num_steps if num_steps else 0.0
         ),
         avg_advance_length=(
             sum(advance_lengths) / num_steps if num_steps else 0.0

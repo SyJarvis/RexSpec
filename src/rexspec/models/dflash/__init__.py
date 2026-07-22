@@ -21,6 +21,7 @@ from .config import (
     DFlashContract,
     DFlashTrainingConfig,
     apply_dflash_config,
+    validate_dflash_model_config,
 )
 
 __all__ = [
@@ -38,6 +39,7 @@ __all__ = [
     "DFLASH_TARGET_LAYER_IDS",
     "DFLASH_VARIANT",
     "apply_dflash_config",
+    "validate_dflash_model_config",
     "build_masked_block",
     "build_target_layer_ids",
     "extract_context_feature",

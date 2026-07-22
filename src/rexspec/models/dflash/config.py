@@ -87,6 +87,42 @@ class DFlashContract:
 DFLASH_CONTRACT = DFlashContract()
 
 
+def validate_dflash_model_config(config: Any) -> None:
+    """Validate dense checkpoints strictly and model-specific checkpoints structurally."""
+
+    dflash_config = getattr(config, "dflash_config", {}) or {}
+    target_layer_ids = tuple(
+        int(value) for value in dflash_config.get("target_layer_ids", ())
+    )
+    is_dense_qwen3 = (
+        int(getattr(config, "num_target_layers", -1)) == 36
+        or int(dflash_config.get("mask_token_id", -1)) == DFLASH_MASK_TOKEN_ID
+        or target_layer_ids == DFLASH_TARGET_LAYER_IDS
+        or dflash_config.get("variant") == "dflash_base"
+    )
+    if is_dense_qwen3:
+        DFLASH_CONTRACT.validate_model_config(config)
+        return
+
+    errors: list[str] = []
+    if int(getattr(config, "num_hidden_layers", 0)) < 1:
+        errors.append("num_hidden_layers must be positive")
+    if not target_layer_ids:
+        errors.append("dflash_config.target_layer_ids must be non-empty")
+    if dflash_config.get("mask_token_id") is None:
+        errors.append("dflash_config.mask_token_id is required")
+    block_size = dflash_config.get("block_size", getattr(config, "block_size", None))
+    if block_size is None or int(block_size) < 2:
+        errors.append("block_size must be >= 2")
+    architectures = set(getattr(config, "architectures", None) or ())
+    if architectures and "DFlashDraftModel" not in architectures:
+        errors.append("architectures must contain DFlashDraftModel")
+    if errors:
+        raise ValueError(
+            "Invalid model-specific DFlash checkpoint: " + "; ".join(errors)
+        )
+
+
 def apply_dflash_config(config: Any) -> Any:
     """Mutate a copied Qwen3 target config into a canonical draft config."""
 

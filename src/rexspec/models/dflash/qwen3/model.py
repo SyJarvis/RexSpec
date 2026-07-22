@@ -22,7 +22,7 @@ from transformers.cache_utils import Cache
 
 
 from ..base import DFlashDraftInputs, DFlashDraftOutput, build_target_layer_ids
-from ..config import DFLASH_CONTRACT
+from ..config import validate_dflash_model_config
 
 
 class DFlashDraftModel(Qwen3PreTrainedModel):
@@ -39,7 +39,7 @@ class DFlashDraftModel(Qwen3PreTrainedModel):
     target_architecture = "qwen3"
 
     def __init__(self, config) -> None:
-        DFLASH_CONTRACT.validate_model_config(config)
+        validate_dflash_model_config(config)
         super().__init__(config)
         self.config = config
         # 主干网络  RMSNorm、DFlashAttention、residual、MLP、residual

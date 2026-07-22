@@ -19,7 +19,7 @@ import torch
 from transformers import AutoConfig, AutoModelForCausalLM, AutoModelForImageTextToText, AutoTokenizer, DynamicCache
 
 from rexspec.models.dflash.base import extract_context_feature, sample
-from rexspec.models.dflash.qwen3 import Qwen3DFlashDraftModel
+from rexspec.models.dflash.qwen3 import DFlashDraftModel
 
 
 DEFAULT_TARGET = "/data/models/llm/Qwen3.5-35B-A3B"
@@ -38,6 +38,7 @@ class Qwen35MoeDFlashStats:
     acceptance_rate: float = 0.0
     avg_acceptance_length: float = 0.0
     avg_advance_length: float = 0.0
+    target_forward_count: int = 0
 
 
 @dataclass(slots=True)
@@ -83,6 +84,7 @@ class Qwen35MoeTargetVerifier:
         self.prompt_length = 0
         self.committed_length = 0
         self.device = target.device
+        self.target_forward_count = 0
 
     @torch.inference_mode()
     def prefill(self, input_ids: torch.Tensor) -> tuple[int, torch.Tensor]:
@@ -193,6 +195,7 @@ class Qwen35MoeTargetVerifier:
         return next_token, hidden_piece
 
     def _target_forward(self, **kwargs):
+        self.target_forward_count += 1
         common_kwargs = {
             "use_cache": True,
             **kwargs,
@@ -219,7 +222,7 @@ class Qwen35MoeTargetVerifier:
 def dflash_generate_qwen35_moe(
     *,
     target: torch.nn.Module,
-    draft: Qwen3DFlashDraftModel,
+    draft: DFlashDraftModel,
     input_ids: torch.Tensor,
     max_new_tokens: int,
     temperature: float = 0.0,
@@ -258,7 +261,9 @@ def dflash_generate_qwen35_moe(
         return _build_result(
             output_tokens=output_tokens,
             num_input_tokens=num_input_tokens,
-            stats=Qwen35MoeDFlashStats(),
+            stats=Qwen35MoeDFlashStats(
+                target_forward_count=verifier.target_forward_count
+            ),
             tokenizer=tokenizer,
             time_to_first_token=time_to_first_token,
             decode_start=None,
@@ -317,7 +322,12 @@ def dflash_generate_qwen35_moe(
         if verify_result.stopped or len(output_tokens) - num_input_tokens >= max_new_tokens:
             break
 
-    stats = _make_stats(acceptance_lengths, advance_lengths, block_size=block_size)
+    stats = _make_stats(
+        acceptance_lengths,
+        advance_lengths,
+        block_size=block_size,
+        target_forward_count=verifier.target_forward_count,
+    )
     return _build_result(
         output_tokens=output_tokens[: num_input_tokens + max_new_tokens],
         num_input_tokens=num_input_tokens,
@@ -401,7 +411,7 @@ def load_qwen35_moe_models(
     target_arch = (target_cfg.architectures or [""])[0]
     target_cls = AutoModelForImageTextToText if target_arch.endswith("ConditionalGeneration") else AutoModelForCausalLM
     target = target_cls.from_pretrained(target_path, **model_kwargs).to(device).eval()
-    draft = Qwen3DFlashDraftModel.from_pretrained(draft_path, **model_kwargs).to(device).eval()
+    draft = DFlashDraftModel.from_pretrained(draft_path, **model_kwargs).to(device).eval()
     return tokenizer, target, draft
 
 
@@ -524,6 +534,7 @@ def _make_stats(
     advance_lengths: list[int],
     *,
     block_size: int,
+    target_forward_count: int,
 ) -> Qwen35MoeDFlashStats:
     num_steps = len(acceptance_lengths)
     accepted_draft_tokens = sum(acceptance_lengths)
@@ -539,8 +550,11 @@ def _make_stats(
             if proposed_draft_tokens > 0
             else 0.0
         ),
-        avg_acceptance_length=accepted_draft_tokens / num_steps if num_steps > 0 else 0.0,
+        avg_acceptance_length=(
+            1.0 + accepted_draft_tokens / num_steps if num_steps > 0 else 0.0
+        ),
         avg_advance_length=sum(advance_lengths) / num_steps if num_steps > 0 else 0.0,
+        target_forward_count=target_forward_count,
     )
 
 
