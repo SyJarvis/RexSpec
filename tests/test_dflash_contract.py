@@ -124,6 +124,34 @@ class DFlashContractTest(unittest.TestCase):
         self.assertEqual(config.architectures, ["DFlashDraftModel"])
         self.assertEqual(config.dflash_config["variant"], "dflash")
 
+    def test_legacy_base_metadata_loads_same_contract(self) -> None:
+        config = Qwen3Config(num_hidden_layers=5)
+        config.num_target_layers = 36
+        config.layer_types = ["full_attention"] * 5
+        config.architectures = ["DFlashBaseDraftModel"]
+        config.dflash_config = {
+            "variant": "dflash_base",
+            "target_layer_ids": [1, 9, 17, 25, 33],
+            "block_size": 16,
+            "mask_token_id": 151669,
+        }
+
+        DFLASH_CONTRACT.validate_model_config(config)
+
+    def test_old_six_layer_contract_is_rejected(self) -> None:
+        config = Qwen3Config(num_hidden_layers=6)
+        config.num_target_layers = 36
+        config.architectures = ["Qwen3DFlashDraftModel"]
+        config.dflash_config = {
+            "variant": "dflash",
+            "target_layer_ids": [1, 7, 14, 20, 27, 33],
+            "block_size": 16,
+            "mask_token_id": 151643,
+        }
+
+        with self.assertRaisesRegex(ValueError, "canonical DFlash contract"):
+            DFLASH_CONTRACT.validate_model_config(config)
+
     def test_generation_uses_one_full_block_verify(self) -> None:
         FakeCache.instances.clear()
         target = FakeTarget()

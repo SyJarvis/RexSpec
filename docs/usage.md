@@ -59,18 +59,12 @@ CUDA_VISIBLE_DEVICES=6,7 vllm serve "$MODEL_DIR" \
 ```
 
 ```
-CUDA_VISIBLE_DEVICES=1,2,3,4 PYTHONPATH=src torchrun   --nproc_per_node=4   --master_port=29546   scripts/train.py   --dflash-variant dflash_base   --training-mode online-vllm   --tokenized /home/runke.zhong/research/projects/rexspec/cache/train/dflash/qwen3_8b_open_perfectblend_full/tokenized.arrow   --target-model /home/runke.zhong/research/models/Qwen3-8B   --target-layer-ids 1,9,17,25,33   --include-verifier-last-layer   --vllm-endpoint http://localhost:8100/v1   --on-generate delete   --hidden-states-dir outputs/train/dflash_base_qwen3_8b_open_perfectblend_full_a8_4card/tmp_hidden   --output-dir outputs/train/dflash_base_qwen3_8b_open_perfectblend_full_a8_4card   --num-draft-layers 5   --mask-token-id 151669   --block-size 16   --rollout-steps 15   --batch-size 16   --max-anchors 8   --epochs 3   --learning-rate 3e-4   --weight-decay 0.01   --warmup-steps 100   --min-lr-ratio 0.1   --dflash-decay-gamma 4   --save-every 500   --prefetch-depth 3   --dtype bfloat16   --device cuda   --seed 42   --request-timeout 300   --max-retries 5   --log-every 10   --wandb-project rexspec-dflash   --wandb-run-name dflash_base_qwen3_8b_open_perfectblend_full_a8_4card
-```
-
-
-```
 cd /home/runke.zhong/research/projects/rexspec
 
 CUDA_VISIBLE_DEVICES=1,2,3,4 PYTHONPATH=src torchrun \
   --nproc_per_node=4 \
   --master_port=29546 \
   scripts/train.py \
-  --dflash-variant dflash_base \
   --training-mode online-vllm \
   --tokenized /home/runke.zhong/research/projects/rexspec/cache/train/dflash/qwen3_8b_open_perfectblend_full/tokenized.arrow \
   --target-model /home/runke.zhong/research/models/Qwen3-8B \
@@ -78,9 +72,9 @@ CUDA_VISIBLE_DEVICES=1,2,3,4 PYTHONPATH=src torchrun \
   --include-verifier-last-layer \
   --vllm-endpoint http://localhost:8100/v1 \
   --on-generate delete \
-  --hidden-states-dir outputs/train/dflash_base_qwen3_8b_open_perfectblend_full_a8_4card/tmp_hidden \
-  --output-dir outputs/train/dflash_base_qwen3_8b_open_perfectblend_full_a8_4card \
-  --resume outputs/train/dflash_base_qwen3_8b_open_perfectblend_full_a8_4card/checkpoint-016500 \
+  --hidden-states-dir outputs/train/dflash_qwen3_8b_open_perfectblend_full_a8_4card/tmp_hidden \
+  --output-dir outputs/train/dflash_qwen3_8b_open_perfectblend_full_a8_4card \
+  --resume outputs/train/dflash_qwen3_8b_open_perfectblend_full_a8_4card/checkpoint-016500 \
   --num-draft-layers 5 \
   --mask-token-id 151669 \
   --block-size 16 \
@@ -102,7 +96,7 @@ CUDA_VISIBLE_DEVICES=1,2,3,4 PYTHONPATH=src torchrun \
   --max-retries 5 \
   --log-every 10 \
   --wandb-project rexspec-dflash \
-  --wandb-run-name dflash_base_qwen3_8b_open_perfectblend_full_a8_4card
+  --wandb-run-name dflash_qwen3_8b_open_perfectblend_full_a8_4card
 ```
 
 ```

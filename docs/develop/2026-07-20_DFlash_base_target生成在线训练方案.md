@@ -1,5 +1,7 @@
 # DFlash Base target-generated 在线训练方案
 
+> Legacy record: `dflash_base` was promoted to the canonical `dflash` contract on 2026-07-22.
+
 ## 一句话摘要
 
 使用 OpenPerfectBlend 的 1,358,762 条 prompt，由 Qwen3-8B greedy

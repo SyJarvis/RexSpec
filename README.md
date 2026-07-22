@@ -317,7 +317,7 @@ max_steps = 10
 
 - 冻结 target model。
 - 使用 target embedding 和 target `lm_head`。
-- 只训练 `Qwen3DFlashDraftModel`。
+- 只训练 canonical `DFlashDraftModel`。
 - `target_hidden` 来自多个 target middle layers。
 - `verifier_last_hidden` 过 target `lm_head` 得到 teacher logits。
 - draft hidden 过同一个 target `lm_head` 得到 student logits。

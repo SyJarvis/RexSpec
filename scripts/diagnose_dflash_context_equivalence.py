@@ -21,7 +21,7 @@ import torch
 from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer, DynamicCache
 
 from rexspec.models.dflash.base import extract_context_feature
-from rexspec.models.dflash.qwen3 import Qwen3DFlashDraftModel
+from rexspec.models.dflash.qwen3 import DFlashDraftModel
 
 
 @dataclass(slots=True)
@@ -237,7 +237,9 @@ def main() -> None:
         target_cls = AutoModelForImageTextToText
 
     target = target_cls.from_pretrained(args.target_model, **model_kwargs).to(args.device).eval()
-    draft = Qwen3DFlashDraftModel.from_pretrained(args.draft_model, **model_kwargs).to(args.device).eval()
+    draft = DFlashDraftModel.from_pretrained(
+        args.draft_model, **model_kwargs
+    ).to(args.device).eval()
 
     block_size = args.block_size or int(draft.block_size)
     mask_token_id = draft.mask_token_id or getattr(draft.config, "dflash_config", {}).get("mask_token_id")

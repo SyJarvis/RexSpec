@@ -75,7 +75,6 @@ cache/train/dflash/qwen3_8b_target_generated_full/tokenized.arrow
 其余关键合同保持不变：
 
 ```text
---dflash-variant dflash_base
 --training-mode online-vllm
 --target-layer-ids 1,9,17,25,33
 --include-verifier-last-layer
@@ -114,7 +113,7 @@ hidden-extraction server 必须使用修复后的实现：
 ```text
 target model: Qwen/Qwen3-8B
 dataset:      mlabonne/open-perfectblend
-draft model:  Qwen3DFlashDraftModel
+draft model:  DFlashDraftModel
 ```
 
 ## 2. 三阶段脚本
@@ -263,7 +262,7 @@ wandb 只镜像本地日志中的指标；本地 `train_log.jsonl` 仍然是主�
 当前训练主体是 RexSpec 中的：
 
 ```text
-Qwen3DFlashDraftModel
+DFlashDraftModel
 ```
 
 也就是 DFlash 架构本身不变。它的核心输入仍然是：
@@ -479,7 +478,7 @@ RexSpec 当前 DFlash 训练借鉴的是训练 recipe，而不是模型架构。
 EAGLE3 的 draft model 是它自己的 autoregression head / decoder 设计。RexSpec 当前仍使用：
 
 ```text
-Qwen3DFlashDraftModel
+DFlashDraftModel
 ```
 
 DFlash 的输入结构、block drafting 逻辑、后续 speculative integration 方向都保持不变。
@@ -495,7 +494,7 @@ EAGLE3:
   multi-layer features -> fused feature -> EAGLE3 draft
 
 RexSpec DFlash:
-  multi-layer hidden states -> DFlash target_hidden -> Qwen3DFlashDraftModel
+  multi-layer hidden states -> DFlash target_hidden -> DFlashDraftModel
 ```
 
 ### 11.3 不缓存完整 target logits

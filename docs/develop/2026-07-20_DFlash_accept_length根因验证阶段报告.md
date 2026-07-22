@@ -1,5 +1,7 @@
 # DFlash Accept Length 根因验证阶段报告
 
+> Legacy record: `dflash_base` was promoted to the canonical `dflash` contract on 2026-07-22.
+
 ## 一句话摘要
 
 当前 `dflash_base` 的低 Accept Length 首先不是 loss 权重或训练预算问题，而是 online-vLLM target signal 抽取链路存在三个叠加的 silent bug：prefix cache 导致只返回未命中的后缀 hidden、DFlash/vLLM layer id 语义差 1、verifier 使用 final RMSNorm 前的 hidden。旧 step 16500 因此不能继续作为 recipe 判断依据；修复后 32 条、7582 tokens 的 online/offline parity 已达到 99.00% teacher top-1 一致率，目前正在重新进行 gamma4/gamma8/uniform 的 1000-step 受控筛选。

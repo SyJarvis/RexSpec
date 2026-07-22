@@ -13,7 +13,7 @@ import torch.nn.functional as F
 from transformers import AutoModelForCausalLM
 
 from rexspec.models.dflash.base import extract_context_feature
-from rexspec.reference.dflash_base.qwen3 import DFlashBaseDraftModel
+from rexspec.models.dflash.qwen3 import DFlashDraftModel
 
 
 def _read_first_rows(path: Path, limit: int) -> list[dict[str, Any]]:
@@ -53,7 +53,7 @@ def _select_anchors(
 
 def _draft_metrics(
     *,
-    draft: DFlashBaseDraftModel,
+    draft: DFlashDraftModel,
     target: Any,
     target_hidden: torch.Tensor,
     verifier_hidden: torch.Tensor,
@@ -193,7 +193,7 @@ def main() -> None:
     ).to(device)
     target.eval()
     drafts = {
-        label: DFlashBaseDraftModel.from_pretrained(path, torch_dtype=dtype)
+        label: DFlashDraftModel.from_pretrained(path, torch_dtype=dtype)
         .to(device)
         .eval()
         for label, path in zip(args.label, args.draft_model)

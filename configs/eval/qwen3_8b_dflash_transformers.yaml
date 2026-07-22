@@ -5,8 +5,8 @@ project:
 
 backend:
   type: transformers
-  target_model: /data/models/Qwen3-8B
-  draft_model: /home/tpc/Documents/nano-dflash/RexSpec/Qwen3-8B-DFlash-b16
+  target_model: /home/runke.zhong/research/models/Qwen3-8B
+  draft_model: /home/runke.zhong/research/models/Qwen3-8B-DFlash-b16
   device: cuda
   dtype: bfloat16
   attn_implementation: sdpa
@@ -20,7 +20,7 @@ method:
   name: dflash
   family: external_drafter
   candidate_type: block
-  draft_checkpoint: /home/tpc/Documents/nano-dflash/RexSpec/Qwen3-8B-DFlash-b16
+  draft_checkpoint: /home/runke.zhong/research/models/Qwen3-8B-DFlash-b16
   requires_target_hidden_states: true
   config:
     block_size: 16

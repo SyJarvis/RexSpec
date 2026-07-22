@@ -22,7 +22,7 @@ _COMPATIBLE_ARCHITECTURES = {
 }
 
 
-TargetArchitecture = Literal["qwen3", "deepseekv4"]
+TargetArchitecture = Literal["qwen3"]
 
 
 @dataclass(frozen=True, slots=True)

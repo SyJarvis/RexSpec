@@ -1,5 +1,7 @@
 # 2026-07-15 DFlash Base 官方对齐实现结果
 
+> Legacy record: the isolated implementation described below became canonical `dflash` on 2026-07-22; its old namespace no longer exists.
+
 ## 一句话摘要
 
 已在 `src/rexspec/reference/dflash_base/` 建立与现有 `dflash` 完全分离的官方契约实现。本地官方 Qwen3-8B-DFlash-b16 checkpoint 可无转换加载，官方 generation 与 `dflash_base` 在 GPU parity gate 中输出 token 和逐轮 Advance length 完全一致。固定 GSM8K 128 prompts 初测中，官方 `dflash_base` 达到 draft-only Accept `5.037`、Advance `6.037`、Output TPS `268.519`，明显高于当前 A8 step 4000 的 Accept `2.060`、Advance `3.060`、Output TPS `59.420`。

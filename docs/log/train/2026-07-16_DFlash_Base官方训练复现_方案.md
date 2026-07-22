@@ -1,5 +1,7 @@
 # 2026-07-16 DFlash Base 官方训练复现方案
 
+> Legacy record: `dflash_base` was promoted to the canonical `dflash` contract on 2026-07-22.
+
 ## 目标
 
 在已经完成官方模型与推理契约对齐的 `dflash_base` 路径上，从头训练 Qwen3-8B DFlash draft，逐步逼近官方 `Qwen3-8B-DFlash-b16` 的训练结果。
