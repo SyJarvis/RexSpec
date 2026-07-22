@@ -32,6 +32,7 @@ class BenchmarkRequestResult:
     prompt: str
     latency_s: float
     text: str
+    output_token_ids: list[int] | None = None
     prompt_tokens: int | None = None
     output_tokens: int | None = None
     total_tokens: int | None = None
@@ -107,6 +108,11 @@ def run_http_benchmark(args: argparse.Namespace) -> dict[str, Any]:
     for sample, request_input in tqdm(warmup_prompts, desc="warmup", unit="req"):
         _send_http(args, request_input, max_new_tokens=min(args.max_new_tokens, 16))
 
+    vllm_metrics_before = (
+        _fetch_vllm_spec_metrics(args.base_url, args.timeout_s)
+        if args.backend == "vllm"
+        else None
+    )
     started_at = time.perf_counter()
     results = _run_concurrent_http(args, benchmark_prompts)
     wall_time_s = time.perf_counter() - started_at
@@ -118,6 +124,9 @@ def run_http_benchmark(args: argparse.Namespace) -> dict[str, Any]:
         num_prompts=len(results),
         concurrency=args.concurrency,
     )
+    if vllm_metrics_before is not None:
+        vllm_metrics_after = _fetch_vllm_spec_metrics(args.base_url, args.timeout_s)
+        _add_vllm_spec_metrics(metrics, vllm_metrics_before, vllm_metrics_after)
 
     output_dir = Path(args.output_dir) if args.output_dir else _default_output_dir(args)
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -376,6 +385,7 @@ def _send_vllm(
         "top_p": top_p,
         "top_k": top_k,
         "chat_template_kwargs": {"enable_thinking": enable_thinking},
+        "return_token_ids": True,
     }
     body = json.dumps(payload).encode("utf-8")
     request = Request(
@@ -414,6 +424,7 @@ def _parse_sglang_result(
         prompt=prompt,
         latency_s=latency_s,
         text=str(raw.get("text") or raw.get("generated_text") or ""),
+        output_token_ids=_optional_token_ids(raw.get("output_ids")),
         prompt_tokens=prompt_tokens,
         output_tokens=output_tokens,
         total_tokens=total_tokens,
@@ -440,6 +451,7 @@ def _parse_vllm_result(
         prompt=json.dumps(messages, ensure_ascii=False),
         latency_s=latency_s,
         text=str(message.get("content") or first_choice.get("text") or ""),
+        output_token_ids=_optional_token_ids(first_choice.get("token_ids")),
         prompt_tokens=prompt_tokens,
         output_tokens=output_tokens,
         total_tokens=total_tokens,
@@ -501,6 +513,81 @@ def _optional_int(value: Any) -> int | None:
     if value is None:
         return None
     return int(value)
+
+
+def _optional_token_ids(value: Any) -> list[int] | None:
+    if value is None:
+        return None
+    return [int(token_id) for token_id in value]
+
+
+_VLLM_SPEC_COUNTERS = {
+    "num_drafts": "vllm:spec_decode_num_drafts_total",
+    "draft_tokens": "vllm:spec_decode_num_draft_tokens_total",
+    "accepted_tokens": "vllm:spec_decode_num_accepted_tokens_total",
+}
+
+
+def _fetch_vllm_spec_metrics(base_url: str, timeout_s: float) -> dict[str, float]:
+    request = Request(f"{base_url.rstrip('/')}/metrics", method="GET")
+    try:
+        with urlopen(request, timeout=timeout_s) as response:
+            metrics_text = response.read().decode("utf-8")
+    except HTTPError as exc:
+        error_body = exc.read().decode("utf-8", errors="replace")
+        raise RuntimeError(
+            f"vLLM metrics request failed with HTTP {exc.code}: {error_body}"
+        ) from exc
+    except URLError as exc:
+        raise RuntimeError(f"Could not reach vLLM metrics endpoint {base_url}: {exc}") from exc
+    return _parse_prometheus_counters(metrics_text, _VLLM_SPEC_COUNTERS)
+
+
+def _parse_prometheus_counters(
+    metrics_text: str,
+    counters: dict[str, str],
+) -> dict[str, float]:
+    totals = {key: 0.0 for key in counters}
+    found: set[str] = set()
+    names_to_keys = {name: key for key, name in counters.items()}
+    for raw_line in metrics_text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        metric_and_labels, separator, raw_value = line.partition(" ")
+        if not separator:
+            continue
+        metric_name = metric_and_labels.partition("{")[0]
+        key = names_to_keys.get(metric_name)
+        if key is None:
+            continue
+        totals[key] += float(raw_value.split()[0])
+        found.add(key)
+    return {key: totals[key] for key in found}
+
+
+def _add_vllm_spec_metrics(
+    metrics: dict[str, Any],
+    before: dict[str, float],
+    after: dict[str, float],
+) -> None:
+    deltas = {
+        key: max(0.0, after[key] - before[key])
+        for key in _VLLM_SPEC_COUNTERS
+        if key in before and key in after
+    }
+    num_drafts = deltas.get("num_drafts")
+    accepted_tokens = deltas.get("accepted_tokens")
+    metrics["spec_decode_num_drafts"] = _whole_number(num_drafts)
+    metrics["spec_decode_draft_tokens"] = _whole_number(deltas.get("draft_tokens"))
+    metrics["spec_decode_accepted_tokens"] = _whole_number(accepted_tokens)
+    if num_drafts is not None and accepted_tokens is not None and num_drafts > 0:
+        metrics["avg_accept_length"] = 1.0 + accepted_tokens / num_drafts
+        metrics["spec_verify_ct"] = int(num_drafts)
+
+
+def _whole_number(value: float | None) -> int | None:
+    return None if value is None else int(value)
 
 
 def _percentile(values: list[float], percentile: int) -> float | None:

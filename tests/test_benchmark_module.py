@@ -35,13 +35,29 @@ class BenchmarkModuleTest(unittest.TestCase):
         self.assertEqual(result.output_tokens, 5)
         self.assertEqual(result.total_tokens, 8)
 
+    def test_parse_sglang_result_extracts_output_token_ids(self) -> None:
+        result = benchmark._parse_sglang_result(
+            SimpleNamespace(prompt_id="p0"),
+            "prompt",
+            {"text": "answer", "output_ids": [10, 11]},
+            1.25,
+        )
+
+        self.assertEqual(result.output_token_ids, [10, 11])
+
     def test_parse_vllm_result_extracts_usage_tokens(self) -> None:
         sample = SimpleNamespace(prompt_id="p0")
         result = benchmark._parse_vllm_result(
             sample,
             [{"role": "user", "content": "prompt"}],
             {
-                "choices": [{"message": {"content": "answer"}, "finish_reason": "stop"}],
+                "choices": [
+                    {
+                        "message": {"content": "answer"},
+                        "finish_reason": "stop",
+                        "token_ids": [10, 11],
+                    }
+                ],
                 "usage": {
                     "prompt_tokens": 3,
                     "completion_tokens": 5,
@@ -56,6 +72,34 @@ class BenchmarkModuleTest(unittest.TestCase):
         self.assertEqual(result.prompt_tokens, 3)
         self.assertEqual(result.output_tokens, 5)
         self.assertEqual(result.total_tokens, 8)
+        self.assertEqual(result.output_token_ids, [10, 11])
+
+    def test_parse_prometheus_counters_and_add_vllm_metrics(self) -> None:
+        before = benchmark._parse_prometheus_counters(
+            """
+            vllm:spec_decode_num_drafts_total{model_name="a"} 10
+            vllm:spec_decode_num_draft_tokens_total{model_name="a"} 160
+            vllm:spec_decode_num_accepted_tokens_total{model_name="a"} 12
+            """,
+            benchmark._VLLM_SPEC_COUNTERS,
+        )
+        after = benchmark._parse_prometheus_counters(
+            """
+            vllm:spec_decode_num_drafts_total{model_name="a"} 14
+            vllm:spec_decode_num_draft_tokens_total{model_name="a"} 224
+            vllm:spec_decode_num_accepted_tokens_total{model_name="a"} 22
+            """,
+            benchmark._VLLM_SPEC_COUNTERS,
+        )
+        metrics: dict[str, object] = {}
+
+        benchmark._add_vllm_spec_metrics(metrics, before, after)
+
+        self.assertEqual(metrics["spec_decode_num_drafts"], 4)
+        self.assertEqual(metrics["spec_decode_draft_tokens"], 64)
+        self.assertEqual(metrics["spec_decode_accepted_tokens"], 10)
+        self.assertEqual(metrics["avg_accept_length"], 3.5)
+        self.assertEqual(metrics["spec_verify_ct"], 4)
 
     def test_aggregate_uses_wall_time_for_throughput(self) -> None:
         results = [
@@ -160,11 +204,19 @@ class BenchmarkModuleTest(unittest.TestCase):
                 "choices": [{"message": {"content": "ok"}}],
                 "usage": {"completion_tokens": 4, "total_tokens": 6},
             },
-        ) as send_mock:
+        ) as send_mock, mock.patch.object(
+            benchmark,
+            "_fetch_vllm_spec_metrics",
+            side_effect=[
+                {"num_drafts": 10.0, "draft_tokens": 160.0, "accepted_tokens": 12.0},
+                {"num_drafts": 12.0, "draft_tokens": 192.0, "accepted_tokens": 15.0},
+            ],
+        ):
             payload = benchmark.run_http_benchmark(args)
 
         self.assertEqual(payload["metrics"]["backend"], "vllm")
         self.assertEqual(payload["metrics"]["output_tokens"], 4)
+        self.assertEqual(payload["metrics"]["avg_accept_length"], 2.5)
         self.assertEqual(send_mock.call_args_list[1].args[1], [{"role": "user", "content": "hello"}])
 
     def test_build_transformers_baseline_config(self) -> None:
