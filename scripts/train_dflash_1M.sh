@@ -76,10 +76,10 @@ exec "$TORCHRUN" --nproc_per_node="$NPROC" scripts/train.py \
     --hidden-states-dir "$OUTPUT_DIR/tmp_hidden" \
     --include-verifier-last-layer \
     --on-generate delete \
-    --num-draft-layers 6 \
+    --num-draft-layers 5 \
     --target-layer-ids 1,9,17,25,33 \
     --block-size 16 \
-    --mask-token-id 151643 \
+    --mask-token-id 151669 \
     --batch-size 16 \
     --epochs 1.0 \
     --learning-rate 3e-4 \

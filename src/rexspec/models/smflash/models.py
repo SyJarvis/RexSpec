@@ -26,7 +26,7 @@ Expected config convention:
 
     draft_config.dflash_config = {
         "target_hidden_size": 6144,
-        "target_layer_ids": [2, 18, 33],
+        "target_layer_ids": [1, 9, 17, 25, 33],
         "mask_token_id": mask_token_id,
         "max_refine_steps": 3,
     }

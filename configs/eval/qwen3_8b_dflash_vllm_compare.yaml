@@ -12,11 +12,11 @@ method:
   name: dflash
   family: external_drafter
   candidate_type: block
-  draft_checkpoint: /home/tpc/Documents/nano-dflash/RexSpec/Qwen3-8B-DFlash-b16
+  draft_checkpoint: /home/runke.zhong/research/models/Qwen3-8B-DFlash-b16
   requires_target_hidden_states: true
   config:
     block_size: 16
-    target_layer_ids: [2, 18, 33]
+    target_layer_ids: [1, 9, 17, 25, 33]
   backend_config:
     # Most vLLM deployments configure speculative decoding at server startup.
     # If your vLLM fork accepts request-level fields, add them under payload/extra_body.

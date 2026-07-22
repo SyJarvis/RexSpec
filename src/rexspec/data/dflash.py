@@ -46,7 +46,7 @@ class ExtractHiddenStatesArgs:
     target_model: str = DEFAULT_TARGET_MODEL
     output_dir: str = "cache/train/dflash/qwen3_8b_open_perfectblend/target_hidden"
     backend: str = "transformers"
-    num_draft_layers: int = 6
+    num_draft_layers: int = 5
     target_layer_ids: list[int] | None = None
     dtype: str = "bfloat16"
     device: str = "cuda"
