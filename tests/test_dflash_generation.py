@@ -39,10 +39,9 @@ class FakeTarget:
         else:
             self._verify_calls += 1
             logits[0, :, 0] = 1.0
+            logits[0, 0, 20] = 2.0
             if input_ids.shape[1] > 1:
-                logits[0, 1, 20] = 2.0
-            if input_ids.shape[1] > 2:
-                logits[0, 2, 31] = 2.0
+                logits[0, 1, 31] = 2.0
         hidden = torch.zeros(input_ids.shape[0], input_ids.shape[1], 4)
         return SimpleNamespace(logits=logits, hidden_states=[hidden, hidden], past_key_values=FakeCache())
 
@@ -75,8 +74,9 @@ class DFlashGenerationTest(unittest.TestCase):
         self.assertEqual(result.stats.accepted_draft_tokens, 1)
         self.assertEqual(result.stats.proposed_draft_tokens, 2)
         self.assertEqual(result.stats.acceptance_rate, 0.5)
-        self.assertEqual(result.stats.avg_acceptance_length, 1.0)
+        self.assertEqual(result.stats.avg_acceptance_length, 2.0)
         self.assertEqual(result.stats.avg_advance_length, 2.0)
+        self.assertEqual(result.stats.target_forward_count, 2)
 
 
 if __name__ == "__main__":

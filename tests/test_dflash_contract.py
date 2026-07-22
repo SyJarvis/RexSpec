@@ -10,7 +10,11 @@ from transformers import AutoConfig
 from transformers.models.qwen3.configuration_qwen3 import Qwen3Config
 
 from rexspec.models.dflash import DFLASH_CONTRACT
-from rexspec.models.dflash.qwen3 import dflash_block_kl, dflash_generate
+from rexspec.models.dflash.qwen3 import (
+    DFlashDraftModel,
+    dflash_block_kl,
+    dflash_generate,
+)
 from rexspec.speculative.dflash.runner import DFlashRunner
 from rexspec.speculative.registry import create_runner
 from rexspec.train.dflash import TrainDFlashArgs, _build_draft_config
@@ -204,6 +208,51 @@ class DFlashContractTest(unittest.TestCase):
         self.assertTrue(torch.isfinite(loss))
         self.assertEqual(draft.target_hidden_shape, (1, 2, 8))
         self.assertEqual(draft.position_ids.tolist(), [[0, 1, 2, 3, 4, 5]])
+
+    def test_dense_training_step_smoke(self) -> None:
+        config = Qwen3Config(
+            hidden_size=16,
+            intermediate_size=32,
+            num_hidden_layers=5,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            vocab_size=32,
+        )
+        config.num_target_layers = 36
+        config.layer_types = ["full_attention"] * 5
+        config.architectures = ["DFlashDraftModel"]
+        config.dflash_config = {
+            "variant": "dflash",
+            "target_layer_ids": [1, 9, 17, 25, 33],
+            "block_size": 16,
+            "mask_token_id": 151669,
+        }
+        draft = DFlashDraftModel(config)
+        lm_head = torch.nn.Linear(16, 32, bias=False)
+        args = SimpleNamespace(
+            block_size=16,
+            mask_token_id=151669,
+            rollout_steps=3,
+            dflash_decay_gamma=4.0,
+        )
+        embedding = lambda token_ids: torch.zeros(*token_ids.shape, 16)
+
+        loss = dflash_block_kl(
+            id_tensor=torch.tensor([1, 2, 3, 4, 5, 6]),
+            target_hidden=torch.randn(6, 80),
+            verifier_last_hidden=torch.randn(6, 16),
+            anchor=2,
+            draft=draft,
+            embed=embedding,
+            lm_head=lm_head,
+            args=args,
+            device=torch.device("cpu"),
+            torch_module=torch,
+        )
+        loss.backward()
+
+        self.assertTrue(torch.isfinite(loss))
+        self.assertIsNotNone(draft.fc.weight.grad)
 
 
 if __name__ == "__main__":
